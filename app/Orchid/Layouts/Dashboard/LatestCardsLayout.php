@@ -33,11 +33,11 @@ class LatestCardsLayout extends Table
                 ->render(fn (ResponsabilityCard $card) => 'No. ' . $card->formatted_code),
 
             TD::make('type', 'Tipo')
-                ->render(fn (ResponsabilityCard $card) => 
-                    $card->type === 'descargo' 
-                        ? '<span class="badge bg-danger text-white">Descargo</span>'
-                        : '<span class="badge bg-success text-white">Asignación</span>'
-                ),
+                ->render(fn (ResponsabilityCard $card) => match ($card->type) {
+                    'descargo'   => '<span class="badge bg-danger text-white">Descargo</span>',
+                    'mal_estado' => '<span class="badge bg-warning text-dark">Mal Estado</span>',
+                    default      => '<span class="badge bg-success text-white">Asignación</span>',
+                }),
 
             TD::make('assign_name', 'Funcionario'),
 
@@ -47,6 +47,12 @@ class LatestCardsLayout extends Table
             TD::make('Acciones')
                 ->align(TD::ALIGN_CENTER)
                 ->render(function (ResponsabilityCard $card) {
+                    $permission = \App\Orchid\Screens\PlatformScreen::permissionForCard($card);
+
+                    if (!auth()->user()?->hasAccess($permission)) {
+                        return '';
+                    }
+
                     return \Orchid\Screen\Actions\DropDown::make()
                         ->icon('bs.three-dots-vertical')
                         ->list([

@@ -10,6 +10,11 @@ use Orchid\Support\Facades\Alert;
 
 class CivilServantEditScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.civil_servants.view'];
+    }
+
     /**
      * @var CivilServant
      */
@@ -52,7 +57,7 @@ class CivilServantEditScreen extends Screen
             Button::make('Eliminar')
                 ->icon('bs.trash')
                 ->method('remove')
-                ->confirm('¿Está seguro de que desea eliminar a este funcionario? Se perderán todas sus vinculaciones.')
+                ->confirm('¿Está seguro de que desea eliminar a este funcionario? Solo se puede eliminar si no tiene tarjetas de responsabilidad.')
                 ->canSee($this->civilServant->exists),
         ];
     }
@@ -80,6 +85,15 @@ class CivilServantEditScreen extends Screen
 
     public function remove(CivilServant $civilServant)
     {
+        // Las tarjetas son el historial de los bienes: un funcionario con tarjetas no se elimina
+        $cardCount = $civilServant->responsabilityCards()->count();
+
+        if ($cardCount > 0) {
+            Alert::warning("No se puede eliminar a {$civilServant->name}: tiene {$cardCount} tarjeta(s) de responsabilidad registradas. Descargue sus bienes y conserve el registro como historial.");
+
+            return redirect()->route('platform.civil_servant.edit', $civilServant);
+        }
+
         $civilServant->delete();
 
         Alert::info('Funcionario eliminado.');

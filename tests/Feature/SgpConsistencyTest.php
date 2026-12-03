@@ -1,0 +1,816 @@
+<?php
+
+use App\Imports\AssetImport;
+use App\Models\Asset;
+use App\Models\Assignment;
+use App\Models\CivilServant;
+use App\Models\ResponsabilityCard;
+use App\Models\User;
+use App\Orchid\Screens\Report\ReportBuilderScreen;
+use App\Services\FixedAssetsManager;
+use App\Services\ResponsabilityCardService;
+use Database\Seeders\RolesSeeder;
+use Orchid\Platform\Models\Role;
+use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Validation\ValidationException;
+use Maatwebsite\Excel\Facades\Excel;
+
+uses(RefreshDatabase::class);
+
+// ── Ayudantes ────────────────────────────────────────────────────────────────
+
+function sgpUser(array $permissions): User
+{
+    $granted = ['platform.index' => true];
+    foreach ($permissions as $permission) {
+        $granted[$permission] = true;
+    }
+
+    return User::factory()->create([
+        'permissions' => $granted,
+        'must_change_password' => false,
+    ]);
+}
+
+function sgpServant(string $name = 'Funcionario'): CivilServant
+{
+    return CivilServant::create(['name' => $name, 'sede' => 'Central', 'unit' => 'Unidad']);
+}
+
+function sgpAsset(string $sicoin, string $state = 'DISPONIBLE', string $category = 'EQUIPO DE COMPUTO'): Asset
+{
+    return Asset::create([
+        'sicoin' => $sicoin,
+        'description' => "Bien {$sicoin}",
+        'value' => 100,
+        'state' => $state,
+        'category' => $category,
+        'date' => now(),
+    ]);
+}
+
+/** Crea una tarjeta con movimientos, igual que lo hacen los flujos de la app. */
+function sgpCard(CivilServant $servant, string $type, string $code, array $assets): ResponsabilityCard
+{
+    $card = ResponsabilityCard::create([
+        'civil_servant_id' => $servant->id,
+        'assign_name' => $servant->name,
+        'assignment_code' => $code,
+        'type' => $type,
+        'assign_date' => now(),
+    ]);
+
+    foreach ($assets as $asset) {
+        Assignment::create(['responsability_card_id' => $card->id, 'asset_id' => $asset->id, 'date' => now()]);
+        $asset->update(['state' => ResponsabilityCardService::STATE_BY_TYPE[$type]]);
+    }
+
+    return $card;
+}
+
+/** Usuario con uno de los roles de activos fijos (los roles se crean con RolesSeeder). */
+function sgpRoleUser(string $role, ?CivilServant $servant = null): User
+{
+    if (!Role::where('slug', $role)->exists()) {
+        (new RolesSeeder())->run();
+    }
+
+    $user = User::factory()->create(['must_change_password' => false, 'permissions' => []]);
+    $user->addRole(Role::where('slug', $role)->first());
+
+    if ($servant) {
+        $user->forceFill(['civil_servant_id' => $servant->id])->save();
+    }
+
+    return $user->refresh();
+}
+
+/** Encargado de activos fijos vigente, con su funcionario vinculado. */
+function sgpManager(string $name = 'Encargada Vigente'): User
+{
+    $user = sgpRoleUser(FixedAssetsManager::ROLE_MANAGER, sgpServant($name));
+    app(FixedAssetsManager::class)->designate($user);
+
+    return $user->refresh();
+}
+
+function callPrivate(object $object, string $method, array $args = []): mixed
+{
+    $reflection = new ReflectionMethod($object, $method);
+
+    return $reflection->invoke($object, ...$args);
+}
+
+// ── 1. Permisos ──────────────────────────────────────────────────────────────
+
+it('bloquea por URL los módulos para los que el usuario no tiene permiso', function () {
+    $user = sgpUser(['sgp.profile.view']);
+
+    foreach (['/admin/assets', '/admin/civil_servants', '/admin/positions', '/admin/responsability_cards', '/admin/reports', '/admin/bad_condition_cards'] as $url) {
+        $this->actingAs($user)->get($url)->assertForbidden();
+    }
+});
+
+it('permite entrar a los módulos con el permiso correspondiente', function () {
+    $user = sgpUser(['sgp.assets.view', 'sgp.reports.view']);
+
+    $this->actingAs($user)->get('/admin/assets')->assertOk();
+    $this->actingAs($user)->get('/admin/reports')->assertOk();
+    $this->actingAs($user)->get('/admin/bad_condition_cards')->assertForbidden();
+});
+
+it('no deja registrar mal estado sin el permiso de bienes en mal estado', function () {
+    $servant = sgpServant();
+    $asset = sgpAsset('A-1');
+    sgpCard($servant, 'asignacion', '1', [$asset]);
+
+    $user = sgpUser(['sgp.assets.view', 'sgp.civil_servants.view']);
+
+    $this->actingAs($user)
+        ->post('/admin/assets/batchDischargeBadCondition', [
+            'selected_asset_ids_bad_condition' => [$asset->id],
+            'observations_bad_condition' => [$asset->id => 'Dañado'],
+        ])
+        ->assertForbidden();
+
+    $this->actingAs($user)
+        ->post("/admin/civil_servants/{$servant->id}/kardex/dischargeAssetBadCondition", [
+            'discharge_asset_id' => $asset->id,
+            'observation' => 'Dañado',
+        ])
+        ->assertForbidden();
+
+    expect($asset->fresh()->state)->toBe('ASIGNADO');
+});
+
+it('no deja descargar desde el panel una tarjeta de mal estado sin permiso', function () {
+    $card = sgpCard(sgpServant(), 'mal_estado', '1', [sgpAsset('A-1')]);
+
+    $this->actingAs(sgpUser(['sgp.responsability_cards.view']))
+        ->post('/admin/main/exportPdf', ['card' => $card->id])
+        ->assertForbidden();
+});
+
+// ── 2. Estado de los bienes ──────────────────────────────────────────────────
+
+it('al eliminar una tarjeta antigua no libera un bien que ya tiene otro funcionario', function () {
+    $asset = sgpAsset('A-1');
+    $old = sgpCard(sgpServant('Ana'), 'asignacion', '10', [$asset]);
+    sgpCard(sgpServant('Ana'), 'descargo', '11', [$asset]);
+    sgpCard(sgpServant('Beto'), 'asignacion', '15', [$asset]);
+
+    app(ResponsabilityCardService::class)->delete($old);
+
+    expect($asset->fresh()->state)->toBe('ASIGNADO');
+});
+
+it('al eliminar la tarjeta vigente el bien vuelve al estado de su movimiento anterior', function () {
+    $ana = sgpServant('Ana');
+    $asset = sgpAsset('A-1');
+    sgpCard($ana, 'asignacion', '10', [$asset]);
+    $discharge = sgpCard($ana, 'descargo', '11', [$asset]);
+    $current = sgpCard(sgpServant('Beto'), 'asignacion', '15', [$asset]);
+
+    $service = app(ResponsabilityCardService::class);
+
+    $service->delete($current);
+    expect($asset->fresh()->state)->toBe('DISPONIBLE');
+
+    $service->delete($discharge);
+    expect($asset->fresh()->state)->toBe('ASIGNADO');
+});
+
+it('no cambia bienes dados de baja al eliminar su tarjeta', function () {
+    $asset = sgpAsset('A-1');
+    $card = sgpCard(sgpServant(), 'asignacion', '10', [$asset]);
+    $asset->update(['state' => 'DE BAJA']);
+
+    app(ResponsabilityCardService::class)->delete($card);
+
+    expect($asset->fresh()->state)->toBe('DE BAJA');
+});
+
+it('al editar una tarjeta antigua no reclama bienes que pasaron a otra', function () {
+    $ana = sgpServant('Ana');
+    $moved = sgpAsset('A-1');
+    $kept = sgpAsset('A-2');
+    $old = sgpCard($ana, 'asignacion', '10', [$moved, $kept]);
+    sgpCard($ana, 'descargo', '11', [$moved]);
+    $other = sgpCard(sgpServant('Beto'), 'asignacion', '12', [$moved]);
+
+    app(ResponsabilityCardService::class)->save(
+        $old,
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '10', 'assign_date' => now()->toDateString()],
+        [$moved->id, $kept->id],
+        [$kept->id => 'Revisado'],
+        'asignacion'
+    );
+
+    expect($moved->fresh()->state)->toBe('ASIGNADO')
+        ->and($moved->fresh()->latestAssignment->responsability_card_id)->toBe($other->id)
+        ->and(Assignment::where('asset_id', $kept->id)->value('observation'))->toBe('Revisado');
+});
+
+it('al quitar un bien de su tarjeta vigente queda disponible', function () {
+    $ana = sgpServant('Ana');
+    $a = sgpAsset('A-1');
+    $b = sgpAsset('A-2');
+    $card = sgpCard($ana, 'asignacion', '10', [$a, $b]);
+
+    app(ResponsabilityCardService::class)->save(
+        $card,
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '10', 'assign_date' => now()->toDateString()],
+        [$a->id],
+        [],
+        'asignacion'
+    );
+
+    expect($a->fresh()->state)->toBe('ASIGNADO')
+        ->and($b->fresh()->state)->toBe('DISPONIBLE');
+});
+
+it('rechaza agregar a una tarjeta un bien que no está disponible', function () {
+    $ana = sgpServant('Ana');
+    $taken = sgpAsset('A-1');
+    sgpCard(sgpServant('Beto'), 'asignacion', '5', [$taken]);
+
+    app(ResponsabilityCardService::class)->save(
+        new ResponsabilityCard(),
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '6', 'assign_date' => now()->toDateString()],
+        [$taken->id],
+        [],
+        'asignacion'
+    );
+})->throws(ValidationException::class);
+
+it('crea la tarjeta aunque no tenga bienes', function () {
+    $ana = sgpServant('Ana');
+
+    $codes = app(ResponsabilityCardService::class)->save(
+        new ResponsabilityCard(),
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '7', 'assign_date' => now()->toDateString()],
+        [],
+        [],
+        'asignacion'
+    );
+
+    expect($codes)->toBe(['7'])
+        ->and(ResponsabilityCard::where('assignment_code', '7')->exists())->toBeTrue();
+});
+
+it('no elimina funcionarios con tarjetas ni bienes con historial', function () {
+    $servant = sgpServant();
+    $asset = sgpAsset('A-1');
+    sgpCard($servant, 'asignacion', '1', [$asset]);
+
+    $user = sgpUser(['sgp.civil_servants.view', 'sgp.assets.view']);
+
+    $this->actingAs($user)->post("/admin/civil_servants/{$servant->id}/edit/remove");
+    $this->actingAs($user)->post("/admin/assets/{$asset->id}/edit/remove");
+
+    expect(CivilServant::find($servant->id))->not->toBeNull()
+        ->and(Asset::find($asset->id))->not->toBeNull()
+        ->and($asset->fresh()->state)->toBe('ASIGNADO');
+});
+
+it('no permite poner a mano un estado que solo dan las tarjetas', function () {
+    $available = sgpAsset('A-1');
+    $assigned = sgpAsset('A-2');
+    sgpCard(sgpServant(), 'asignacion', '1', [$assigned]);
+
+    $user = sgpUser(['sgp.assets.view', 'sgp.assets.write_off']);
+    $payload = fn (Asset $a, string $state) => ['asset' => [
+        'sicoin' => $a->sicoin, 'description' => $a->description, 'value' => 100,
+        'state' => $state, 'category' => $a->category, 'date' => now()->format('Y-m-d'),
+    ]];
+
+    $this->actingAs($user)->post("/admin/assets/{$available->id}/edit/save", $payload($available, 'ASIGNADO'));
+    $this->actingAs($user)->post("/admin/assets/{$assigned->id}/edit/save", $payload($assigned, 'DISPONIBLE'));
+    $this->actingAs($user)->post("/admin/assets/{$assigned->id}/edit/save", $payload($assigned, 'SUSTRAÍDO'));
+
+    expect($available->fresh()->state)->toBe('DISPONIBLE')
+        ->and($assigned->fresh()->state)->toBe('SUSTRAÍDO');
+});
+
+it('solo permite descargar desde el kardex bienes asignados a ese funcionario', function () {
+    $ana = sgpServant('Ana');
+    $beto = sgpServant('Beto');
+    $asset = sgpAsset('A-1');
+    sgpCard($beto, 'asignacion', '1', [$asset]);
+
+    $this->actingAs(sgpUser(['sgp.civil_servants.view']))
+        ->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAsset", [
+            'discharge_asset_id' => $asset->id,
+            'observation' => 'Devolución',
+        ]);
+
+    expect($asset->fresh()->state)->toBe('ASIGNADO')
+        ->and(ResponsabilityCard::where('type', 'descargo')->exists())->toBeFalse();
+});
+
+// ── 3. Importación de bienes ─────────────────────────────────────────────────
+
+it('la importación no sobrescribe estados de tarjetas y omite filas inválidas', function () {
+    $assigned = sgpAsset('100');
+    sgpCard(sgpServant(), 'asignacion', '1', [$assigned]);
+    $old = sgpAsset('200');
+    $old->update(['date' => '2020-01-15', 'category' => 'DE COMUNICACIONES']);
+
+    $csv = tempnam(sys_get_temp_dir(), 'sgp') . '.csv';
+    file_put_contents($csv, implode("\n", [
+        'sicoin,descripcion,libro,folio,valor,estado,categoria,fecha',
+        '100,Bien asignado actualizado,L1,F1,500,DISPONIBLE,,',
+        '200,Bien viejo,,,,,,',
+        ',Sin sicoin,,,10,,,',
+        '300,Nuevo asignado,,,10,ASIGNADO,,',
+        '400,Nuevo sustraido,,,abc,SUSTRAIDO,,',
+        '500,Nuevo ok,,,25.50,,DE OFICINA Y MUEBLES,03-12-2026',
+    ]));
+
+    $import = new AssetImport();
+    Excel::import($import, $csv);
+
+    expect($assigned->fresh()->state)->toBe('ASIGNADO')
+        ->and($assigned->fresh()->description)->toBe('Bien asignado actualizado')
+        ->and($old->fresh()->date->format('Y-m-d'))->toBe('2020-01-15')
+        ->and($old->fresh()->category)->toBe('DE COMUNICACIONES')
+        ->and(Asset::where('sicoin', '300')->exists())->toBeFalse()
+        ->and(Asset::where('sicoin', '400')->exists())->toBeFalse()
+        ->and(Asset::where('sicoin', '500')->first()->date->format('Y-m-d'))->toBe('2026-12-03')
+        ->and($import->imported)->toBe(1)
+        ->and($import->updated)->toBe(2)
+        ->and($import->statesKept)->toBe(1)
+        ->and($import->errors)->toHaveCount(3)
+        ->and($import->errors[0])->toStartWith('Fila 4:');
+});
+
+// ── 4. PDF ───────────────────────────────────────────────────────────────────
+
+it('genera PDF válidos en el constructor de reportes y en el panel', function () {
+    $card = sgpCard(sgpServant(), 'asignacion', '1', [sgpAsset('A-1')]);
+    $user = sgpUser(['sgp.reports.view', 'sgp.responsability_cards.view']);
+
+    $report = $this->actingAs($user)->post('/admin/reports/exportBuilderPdf', [
+        'data_source' => 'assets',
+        'columns' => ['asset.sicoin', 'asset.description'],
+    ]);
+    $dashboard = $this->actingAs($user)->post('/admin/main/exportPdf', ['card' => $card->id]);
+
+    $report->assertOk();
+    $dashboard->assertOk();
+    expect(substr($report->getContent(), 0, 5))->toBe('%PDF-')
+        ->and(substr($dashboard->getContent(), 0, 5))->toBe('%PDF-');
+});
+
+// ── 5. Numeración ────────────────────────────────────────────────────────────
+
+it('mal estado lleva su propia numeración y asignación/descargo comparten la suya', function () {
+    $service = app(ResponsabilityCardService::class);
+    $ana = sgpServant('Ana');
+    sgpCard($ana, 'asignacion', '1', []);
+    sgpCard($ana, 'descargo', '2', []);
+
+    $badCodes = $service->save(
+        new ResponsabilityCard(),
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '1', 'assign_date' => now()->toDateString()],
+        [],
+        [],
+        'mal_estado'
+    );
+
+    expect($badCodes)->toBe(['1'])
+        ->and($service->nextCode('mal_estado'))->toBe('2')
+        ->and($service->nextCode('asignacion'))->toBe('3')
+        ->and($service->nextCode('descargo'))->toBe('3');
+
+    expect(fn () => $service->save(
+        new ResponsabilityCard(),
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '2', 'assign_date' => now()->toDateString()],
+        [],
+        [],
+        'asignacion'
+    ))->toThrow(ValidationException::class);
+});
+
+// ── 6. Constructor de reportes ───────────────────────────────────────────────
+
+it('el constructor de reportes aplica los filtros en todos los orígenes', function () {
+    $ana = sgpServant('Ana');
+    $beto = sgpServant('Beto');
+    $pc = sgpAsset('PC', 'DISPONIBLE', 'EQUIPO DE COMPUTO');
+    $desk = sgpAsset('ESC', 'DISPONIBLE', 'DE OFICINA Y MUEBLES');
+    $anaCard = sgpCard($ana, 'asignacion', '1', [$pc]);
+    sgpCard($beto, 'asignacion', '2', [$desk]);
+    $anaCard->update(['assign_date' => '2026-01-10']);
+
+    $screen = new ReportBuilderScreen();
+    $filters = fn (array $f) => array_merge(['state' => '', 'category' => '', 'date_from' => '', 'date_to' => '', 'civil_servant_id' => ''], $f);
+
+    $cards = callPrivate($screen, 'querySource', ['cards', $filters(['category' => 'EQUIPO DE COMPUTO'])]);
+    $cardsByDate = callPrivate($screen, 'querySource', ['cards', $filters(['date_to' => '2026-02-01'])]);
+    $servants = callPrivate($screen, 'querySource', ['civil_servants', $filters(['category' => 'DE OFICINA Y MUEBLES'])]);
+    $movements = callPrivate($screen, 'querySource', ['movements', $filters(['category' => 'EQUIPO DE COMPUTO'])]);
+
+    expect($cards->pluck('assignment_code')->all())->toBe(['1'])
+        ->and($cardsByDate->pluck('assignment_code')->all())->toBe(['1'])
+        ->and($servants->pluck('name')->all())->toBe(['Beto'])
+        ->and($movements->pluck('asset_id')->all())->toBe([$pc->id]);
+});
+
+it('el reporte de movimientos distingue los de mal estado', function () {
+    $asset = sgpAsset('A-1');
+    sgpCard(sgpServant(), 'mal_estado', '1', [$asset]);
+
+    $screen = new ReportBuilderScreen();
+    $extractors = callPrivate($screen, 'getExtractors');
+    $movement = Assignment::with('responsabilityCard')->first();
+
+    expect($extractors['mov.type']($movement))->toBe('Mal Estado');
+});
+
+it('el kardex descarga y manda a mal estado con sus propias secuencias', function () {
+    $ana = sgpServant('Ana');
+    $toDischarge = sgpAsset('A-1');
+    $toBadCondition = sgpAsset('A-2');
+    sgpCard($ana, 'asignacion', '7', [$toDischarge, $toBadCondition]);
+
+    $user = sgpUser(['sgp.civil_servants.view', 'sgp.bad_condition.view']);
+    $encargado = sgpManager()->civilServant;
+
+    $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAsset", [
+        'discharge_asset_id' => $toDischarge->id,
+        'observation' => 'Devolución',
+    ])->assertRedirect();
+
+    $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
+        'discharge_asset_id' => $toBadCondition->id,
+        'observation' => 'Dañado',
+    ])->assertRedirect();
+
+    $badCard = ResponsabilityCard::where('type', 'mal_estado')->first();
+
+    expect($toDischarge->fresh()->state)->toBe('DISPONIBLE')
+        ->and($toBadCondition->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and(ResponsabilityCard::where('type', 'descargo')->orderBy('id')->pluck('assignment_code')->all())->toBe(['8', '9'])
+        ->and($badCard->assignment_code)->toBe('1')
+        ->and($badCard->civil_servant_id)->toBe($encargado->id);
+});
+
+// ── Reparto en hojas ─────────────────────────────────────────────────────────
+
+function sgpPdfPages(ResponsabilityCard $card): int
+{
+    $pdf = app(ResponsabilityCardService::class)->pdf($card);
+    $pdf->render();
+
+    return $pdf->getDomPDF()->getCanvas()->get_page_count();
+}
+
+function sgpLongAsset(string $sicoin, int $chars): Asset
+{
+    $asset = sgpAsset($sicoin);
+    $asset->update(['description' => mb_substr(str_repeat('ESCRITORIO DE MADERA DE CEDRO CON TRES GAVETAS Y CHAPA ', 20), 0, $chars)]);
+
+    return $asset;
+}
+
+it('llena cada hoja con todos los bienes que caben, sin pasar a una segunda página', function () {
+    $service = app(ResponsabilityCardService::class);
+    $lengths = [20, 300, 45, 160, 20, 20, 90, 20, 250, 20, 20, 60, 20, 20, 130, 20, 20, 20, 400, 20, 20, 75, 20, 20, 20, 20, 20, 20, 20, 20];
+    $ids = [];
+    foreach ($lengths as $i => $chars) {
+        $ids[] = sgpLongAsset("M-{$i}", $chars)->id;
+    }
+    $observations = [$ids[3] => 'Pantalla rayada en la esquina inferior derecha'];
+
+    $pages = $service->paginateAssets($ids, $observations);
+
+    expect(array_merge(...$pages))->toBe($ids); // mismo orden, sin perder ni repetir bienes
+
+    $fits = new ReflectionMethod($service, 'fitsOnOneSheet');
+    $assets = Asset::whereIn('id', $ids)->get()->keyBy('id');
+    $offset = 0;
+    foreach ($pages as $page) {
+        $offset += count($page);
+        expect($fits->invoke($service, $page, $assets, $observations))->toBeTrue();
+        if ($offset < count($ids)) {
+            // Con el bien siguiente ya no cabría: la hoja va llena
+            expect($fits->invoke($service, [...$page, $ids[$offset]], $assets, $observations))->toBeFalse();
+        }
+    }
+});
+
+it('caben 22 bienes de descripción corta por hoja', function () {
+    $ids = [];
+    foreach (range(1, 23) as $i) {
+        $ids[] = sgpAsset("C-{$i}")->id;
+    }
+
+    $pages = app(ResponsabilityCardService::class)->paginateAssets($ids);
+
+    expect(array_map('count', $pages))->toBe([22, 1]);
+});
+
+it('reparte en hojas los descargos en lote y cada constancia ocupa una página', function () {
+    $ana = sgpServant('Ana');
+    $assets = [];
+    foreach (range(1, 14) as $i) {
+        $assets[] = sgpLongAsset("D-{$i}", 160);
+    }
+    sgpCard($ana, 'asignacion', '40', $assets);
+
+    $ids = array_map(fn ($a) => $a->id, $assets);
+    $this->actingAs(sgpUser(['sgp.assets.view']))
+        ->post('/admin/assets/batchDischargeNormal', [
+            'selected_asset_ids_normal' => $ids,
+            'observations_normal' => array_fill_keys($ids, 'Devolución'),
+        ])->assertRedirect();
+
+    $discharges = ResponsabilityCard::where('type', 'descargo')->orderBy('id')->get();
+
+    expect($discharges->count())->toBeGreaterThan(1)
+        ->and($discharges->pluck('assignment_code')->all())->toBe(array_map('strval', range(41, 40 + $discharges->count())))
+        ->and($discharges->sum(fn ($c) => $c->assignments()->count()))->toBe(14)
+        ->and(Asset::whereIn('id', $ids)->where('state', 'DISPONIBLE')->count())->toBe(14);
+
+    foreach ($discharges as $discharge) {
+        expect(sgpPdfPages($discharge))->toBe(1);
+    }
+});
+
+it('reparte en hojas el mal estado en lote para el funcionario y el encargado', function () {
+    $ana = sgpServant('Ana');
+    $assets = [];
+    foreach (range(1, 14) as $i) {
+        $assets[] = sgpLongAsset("E-{$i}", 160);
+    }
+    sgpCard($ana, 'asignacion', '40', $assets);
+
+    $user = sgpUser(['sgp.assets.view', 'sgp.bad_condition.view']);
+    sgpManager();
+
+    $ids = array_map(fn ($a) => $a->id, $assets);
+    $this->actingAs($user)
+        ->post('/admin/assets/batchDischargeBadCondition', [
+            'selected_asset_ids_bad_condition' => $ids,
+            'observations_bad_condition' => array_fill_keys($ids, 'Dañado'),
+        ])->assertRedirect();
+
+    $discharges = ResponsabilityCard::where('type', 'descargo')->orderBy('id')->get();
+    $badCards = ResponsabilityCard::where('type', 'mal_estado')->orderBy('id')->get();
+
+    expect($discharges->count())->toBeGreaterThan(1)
+        ->and($badCards->count())->toBe($discharges->count())
+        ->and($badCards->pluck('assignment_code')->all())->toBe(array_map('strval', range(1, $badCards->count())))
+        ->and(Asset::whereIn('id', $ids)->where('state', 'EN MAL ESTADO')->count())->toBe(14);
+
+    foreach ($discharges->concat($badCards) as $card) {
+        expect(sgpPdfPages($card))->toBe(1);
+    }
+});
+
+it('al crear una tarjeta a mano con muchos bienes genera las hojas siguientes', function () {
+    $ana = sgpServant('Ana');
+    $ids = [];
+    foreach (range(1, 30) as $i) {
+        $ids[] = sgpAsset("F-{$i}")->id;
+    }
+
+    $codes = app(ResponsabilityCardService::class)->save(
+        new ResponsabilityCard(),
+        ['civil_servant_id' => $ana->id, 'assignment_code' => '50', 'assign_date' => now()->toDateString()],
+        $ids,
+        [],
+        'asignacion'
+    );
+
+    expect($codes)->toBe(['50', '51']);
+
+    foreach (ResponsabilityCard::all() as $card) {
+        expect(sgpPdfPages($card))->toBe(1);
+    }
+});
+
+it('sugiere el siguiente número sin rellenar el campo', function () {
+    sgpCard(sgpServant(), 'asignacion', '8', []);
+    sgpCard(sgpServant(), 'mal_estado', '3', []);
+
+    $user = sgpUser(['sgp.responsability_cards.view', 'sgp.bad_condition.view']);
+
+    $normal = $this->actingAs($user)->get('/admin/responsability_cards/create')->assertOk()->getContent();
+    $bad = $this->actingAs($user)->get('/admin/bad_condition_cards/create')->assertOk()->getContent();
+
+    expect($normal)->toContain('placeholder="Sugerido: 9"')
+        ->and($bad)->toContain('placeholder="Sugerido: 4"');
+
+    preg_match('/<input[^>]*name="responsabilityCard\[assignment_code\]"[^>]*>/', $normal, $input);
+    expect($input[0] ?? '')->not->toMatch('/value="[^"]+"/');
+});
+
+// ── Roles de activos fijos y encargado vigente ──────────────────────────────
+
+it('crea los tres roles con el reparto de permisos acordado', function () {
+    (new RolesSeeder())->run();
+    (new RolesSeeder())->run(); // se puede ejecutar varias veces
+
+    $permissions = fn (string $slug) => array_keys(array_filter(Role::where('slug', $slug)->first()->permissions));
+
+    expect(Role::count())->toBe(3)
+        ->and($permissions(FixedAssetsManager::ROLE_ASSISTANT))->not->toContain('sgp.bad_condition.view', 'sgp.assets.write_off', 'sgp.assets.delete', 'sgp.responsability_cards.delete', 'platform.systems.users')
+        ->and($permissions(FixedAssetsManager::ROLE_ASSISTANT))->toContain('sgp.assets.view', 'sgp.responsability_cards.view', 'sgp.reports.view')
+        ->and($permissions(FixedAssetsManager::ROLE_MANAGER))->toContain('sgp.bad_condition.view', 'sgp.assets.write_off', 'sgp.assets.delete', 'sgp.responsability_cards.delete')
+        ->and($permissions(FixedAssetsManager::ROLE_MANAGER))->not->toContain('platform.systems.users', 'platform.systems.roles')
+        ->and($permissions(FixedAssetsManager::ROLE_ADMIN))->toContain('platform.systems.users', 'sgp.bad_condition.view');
+});
+
+it('el asistente trabaja en el día a día pero no entra a mal estado ni hace acciones irreversibles', function () {
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    sgpManager();
+    $ana = sgpServant('Ana');
+    $assigned = sgpAsset('A-1');
+    $loose = sgpAsset('A-2');
+    $card = sgpCard($ana, 'asignacion', '1', [$assigned]);
+
+    foreach (['/admin/assets', '/admin/civil_servants', '/admin/responsability_cards', '/admin/reports', "/admin/civil_servants/{$ana->id}/kardex"] as $url) {
+        $this->actingAs($assistant)->get($url)->assertOk();
+    }
+
+    $this->actingAs($assistant)->get('/admin/bad_condition_cards')->assertForbidden();
+    $this->actingAs($assistant)->get('/admin/users')->assertForbidden();
+
+    $this->actingAs($assistant)->post('/admin/assets/batchDischargeBadCondition', [
+        'selected_asset_ids_bad_condition' => [$assigned->id],
+        'observations_bad_condition' => [$assigned->id => 'Dañado'],
+    ])->assertForbidden();
+
+    $this->actingAs($assistant)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
+        'discharge_asset_id' => $assigned->id,
+        'observation' => 'Dañado',
+    ])->assertForbidden();
+
+    $this->actingAs($assistant)->post('/admin/responsability_cards/remove', ['id' => $card->id])->assertForbidden();
+    $this->actingAs($assistant)->post("/admin/responsability_cards/{$card->id}/edit/remove")->assertForbidden();
+    $this->actingAs($assistant)->post("/admin/assets/{$loose->id}/edit/remove")->assertForbidden();
+
+    $this->actingAs($assistant)->post("/admin/assets/{$loose->id}/edit/save", ['asset' => [
+        'sicoin' => 'A-2', 'description' => 'Bien A-2', 'value' => 100,
+        'state' => 'DE BAJA', 'category' => $loose->category, 'date' => now()->format('Y-m-d'),
+    ]])->assertSessionHasErrors('asset.state');
+
+    // Sí puede editar datos sin tocar el estado
+    $this->actingAs($assistant)->post("/admin/assets/{$loose->id}/edit/save", ['asset' => [
+        'sicoin' => 'A-2', 'description' => 'Descripción corregida', 'value' => 100,
+        'state' => 'DISPONIBLE', 'category' => $loose->category, 'date' => now()->format('Y-m-d'),
+    ]])->assertSessionHasNoErrors();
+
+    expect(ResponsabilityCard::find($card->id))->not->toBeNull()
+        ->and($assigned->fresh()->state)->toBe('ASIGNADO')
+        ->and($loose->fresh()->state)->toBe('DISPONIBLE')
+        ->and($loose->fresh()->description)->toBe('Descripción corregida');
+});
+
+it('el encargado sí puede dar de baja, eliminar bienes y tarjetas', function () {
+    $manager = sgpManager();
+    $loose = sgpAsset('A-1');
+    $toDelete = sgpAsset('A-2');
+    $card = sgpCard(sgpServant('Ana'), 'asignacion', '1', [sgpAsset('A-3')]);
+
+    $this->actingAs($manager)->post("/admin/assets/{$loose->id}/edit/save", ['asset' => [
+        'sicoin' => 'A-1', 'description' => 'Bien A-1', 'value' => 100,
+        'state' => 'DE BAJA', 'category' => $loose->category, 'date' => now()->format('Y-m-d'),
+    ]])->assertSessionHasNoErrors();
+    $this->actingAs($manager)->post("/admin/assets/{$toDelete->id}/edit/remove")->assertRedirect();
+    $this->actingAs($manager)->post('/admin/responsability_cards/remove', ['id' => $card->id])->assertRedirect();
+
+    expect($loose->fresh()->state)->toBe('DE BAJA')
+        ->and(Asset::find($toDelete->id))->toBeNull()
+        ->and(ResponsabilityCard::find($card->id))->toBeNull();
+});
+
+it('el asistente no puede dar de baja ni revertir bajas por importación', function () {
+    sgpAsset('A-1');
+    sgpAsset('A-2', 'DE BAJA');
+
+    $import = new AssetImport(canWriteOff: false);
+    $import->collection(collect([
+        collect(['sicoin' => 'A-1', 'estado' => 'DE BAJA']),
+        collect(['sicoin' => 'A-2', 'estado' => 'DISPONIBLE']),
+        collect(['sicoin' => 'N-1', 'descripcion' => 'Nuevo', 'estado' => 'SUSTRAÍDO']),
+        collect(['sicoin' => 'N-2', 'descripcion' => 'Nuevo disponible', 'valor' => '50']),
+    ]));
+
+    expect($import->errors)->toHaveCount(3)
+        ->and($import->imported)->toBe(1)
+        ->and(Asset::firstWhere('sicoin', 'A-1')->state)->toBe('DISPONIBLE')
+        ->and(Asset::firstWhere('sicoin', 'A-2')->state)->toBe('DE BAJA')
+        ->and(Asset::firstWhere('sicoin', 'N-1'))->toBeNull();
+});
+
+it('los bienes en mal estado van al encargado vigente aunque opere otro usuario', function () {
+    $manager = sgpManager('Encargada Vigente');
+    $admin = sgpRoleUser(FixedAssetsManager::ROLE_ADMIN);
+    $ana = sgpServant('Ana');
+    $asset = sgpAsset('A-1');
+    sgpCard($ana, 'asignacion', '1', [$asset]);
+
+    $this->actingAs($admin)->post('/admin/assets/batchDischargeBadCondition', [
+        'selected_asset_ids_bad_condition' => [$asset->id],
+        'observations_bad_condition' => [$asset->id => 'Dañado'],
+    ])->assertRedirect();
+
+    $badCard = ResponsabilityCard::where('type', 'mal_estado')->first();
+
+    expect($badCard->civil_servant_id)->toBe($manager->civil_servant_id)
+        ->and($asset->fresh()->state)->toBe('EN MAL ESTADO');
+});
+
+it('sin encargado vigente el registro de mal estado avisa y no cambia nada', function () {
+    $user = sgpRoleUser(FixedAssetsManager::ROLE_ADMIN);
+    $ana = sgpServant('Ana');
+    $asset = sgpAsset('A-1');
+    sgpCard($ana, 'asignacion', '1', [$asset]);
+
+    $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
+        'discharge_asset_id' => $asset->id,
+        'observation' => 'Dañado',
+    ])->assertSessionHasErrors(['observation' => app(FixedAssetsManager::class)->missingMessage()]);
+
+    expect($asset->fresh()->state)->toBe('ASIGNADO')
+        ->and(ResponsabilityCard::count())->toBe(1);
+});
+
+it('solo hay un encargado vigente y debe tener el rol y un funcionario', function () {
+    $manager = app(FixedAssetsManager::class);
+    $first = sgpManager('Primera');
+    $second = sgpRoleUser(FixedAssetsManager::ROLE_MANAGER, sgpServant('Segunda'));
+    $noServant = sgpRoleUser(FixedAssetsManager::ROLE_MANAGER);
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT, sgpServant('Asistente'));
+
+    expect(fn () => $manager->designate($noServant))->toThrow(ValidationException::class)
+        ->and(fn () => $manager->designate($assistant))->toThrow(ValidationException::class);
+
+    $manager->designate($second);
+
+    expect($first->fresh()->is_asset_manager)->toBeFalse()
+        ->and($manager->current()->id)->toBe($second->id)
+        ->and($manager->currentServant()->name)->toBe('Segunda');
+});
+
+it('la firma del encargado en la tarjeta es la del encargado vigente, no la de quien imprime', function () {
+    sgpManager('Encargada Vigente');
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $assistant->forceFill(['name' => 'Asistente Que Imprime'])->save();
+    $card = sgpCard(sgpServant('Ana'), 'asignacion', '1', [sgpAsset('A-1')]);
+
+    $this->actingAs($assistant);
+    $html = view('pdf.responsability_card', app(ResponsabilityCardService::class)->pdfData($card))->render();
+
+    expect($html)->toContain('Encargada Vigente')
+        ->and($html)->not->toContain('Asistente Que Imprime');
+
+    $this->actingAs($assistant)->post('/admin/responsability_cards/exportPdf?card=' . $card->id)
+        ->assertOk()
+        ->assertHeader('content-type', 'application/pdf');
+});
+
+it('desde Usuarios se vincula el funcionario y se marca al encargado; si pierde el rol deja de serlo', function () {
+    $admin = sgpRoleUser(FixedAssetsManager::ROLE_ADMIN);
+    $servant = sgpServant('Carla');
+    $carla = sgpRoleUser(FixedAssetsManager::ROLE_MANAGER);
+    $managerRole = Role::where('slug', FixedAssetsManager::ROLE_MANAGER)->first();
+    $assistantRole = Role::where('slug', FixedAssetsManager::ROLE_ASSISTANT)->first();
+
+    $this->actingAs($admin)->post("/admin/users/{$carla->id}/edit/save", ['user' => [
+        'name' => $carla->name, 'email' => $carla->email,
+        'civil_servant_id' => $servant->id, 'roles' => [$managerRole->id],
+    ]])->assertSessionHasNoErrors();
+
+    $this->actingAs($admin)->post("/admin/users/{$carla->id}/edit/markAsManager")->assertSessionHasNoErrors();
+
+    expect($carla->fresh()->civil_servant_id)->toBe($servant->id)
+        ->and($carla->fresh()->is_asset_manager)->toBeTrue();
+
+    // Otro usuario no puede quedar vinculado al mismo funcionario
+    $other = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $this->actingAs($admin)->post("/admin/users/{$other->id}/edit/save", ['user' => [
+        'name' => $other->name, 'email' => $other->email,
+        'civil_servant_id' => $servant->id, 'roles' => [$assistantRole->id],
+    ]])->assertSessionHasErrors('user.civil_servant_id');
+
+    // Si Carla pasa a asistente, deja de ser la encargada vigente
+    $this->actingAs($admin)->post("/admin/users/{$carla->id}/edit/save", ['user' => [
+        'name' => $carla->name, 'email' => $carla->email,
+        'civil_servant_id' => $servant->id, 'roles' => [$assistantRole->id],
+    ]]);
+
+    expect($carla->fresh()->is_asset_manager)->toBeFalse();
+
+    // El perfil propio no permite vincularse ni marcarse como encargado
+    $this->actingAs($other)->post('/admin/profile/save', ['user' => [
+        'name' => $other->name, 'email' => $other->email,
+        'civil_servant_id' => $servant->id, 'is_asset_manager' => true,
+    ]]);
+
+    expect($other->fresh()->civil_servant_id)->toBeNull()
+        ->and($other->fresh()->is_asset_manager)->toBeFalse();
+});

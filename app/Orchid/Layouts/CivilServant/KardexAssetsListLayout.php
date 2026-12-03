@@ -60,7 +60,8 @@ class KardexAssetsListLayout extends Table
                         ->asyncParameters([
                             'asset' => $asset->id,
                         ])
-                        ->type(Color::WARNING),
+                        ->type(Color::WARNING)
+                        ->canSee((bool) auth()->user()?->hasAccess('sgp.bad_condition.view')),
                 ])),
         ];
     }

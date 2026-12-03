@@ -81,7 +81,8 @@ class ResponsabilityCardListLayout extends Table
                             ->confirm('Una vez eliminada la tarjeta, todos los registros asociados se borrarán permanentemente.')
                             ->method('remove', [
                                 'id' => $card->id,
-                            ]),
+                            ])
+                            ->canSee((bool) auth()->user()?->hasAccess('sgp.responsability_cards.delete')),
                     ])),
         ];
     }

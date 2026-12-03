@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace App\Orchid\Screens;
 
+use App\Models\ResponsabilityCard;
+use App\Services\ResponsabilityCardService;
 use Orchid\Screen\Screen;
 use Orchid\Support\Facades\Layout;
 use Illuminate\Http\Request;
@@ -146,24 +148,34 @@ class PlatformScreen extends Screen
     }
 
     // Métodos para permitir la descarga directa desde el Dashboard
-    public function exportPdf(Request $request)
+    public function exportPdf(Request $request, ResponsabilityCardService $cards)
     {
-        $card = \App\Models\ResponsabilityCard::findOrFail($request->input('card'));
-        $assignments = $card->assignments()->with('asset')->get();
+        $card = $this->findAuthorizedCard($request);
 
-        $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('pdf.responsability_card', [
-            'card' => $card,
-            'assignments' => $assignments,
-        ])->setPaper('letter', 'landscape');
-
-        return response()->streamDownload(function () use ($pdf) {
-            echo $pdf->stream();
-        }, 'tarjeta_responsabilidad_' . $card->assignment_code . '.pdf');
+        return $cards->pdf($card)->download('tarjeta_responsabilidad_' . $card->assignment_code . '.pdf');
     }
 
     public function exportExcel(Request $request)
     {
-        $card = \App\Models\ResponsabilityCard::findOrFail($request->input('card'));
+        $card = $this->findAuthorizedCard($request);
+
         return \Maatwebsite\Excel\Facades\Excel::download(new \App\Exports\ResponsabilityCardExport($card), 'tarjeta_responsabilidad_' . $card->assignment_code . '.xlsx');
+    }
+
+    /**
+     * Permiso necesario para descargar una tarjeta según su tipo.
+     */
+    public static function permissionForCard(ResponsabilityCard $card): string
+    {
+        return $card->type === 'mal_estado' ? 'sgp.bad_condition.view' : 'sgp.responsability_cards.view';
+    }
+
+    private function findAuthorizedCard(Request $request): ResponsabilityCard
+    {
+        $card = ResponsabilityCard::findOrFail($request->input('card'));
+
+        abort_unless($request->user()?->hasAccess(self::permissionForCard($card)), 403);
+
+        return $card;
     }
 }

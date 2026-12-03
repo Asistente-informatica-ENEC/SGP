@@ -35,9 +35,13 @@
         }
         th, td {
             border: 1px solid #000;
-            padding: 4px;
+            /* Relleno vertical reducido para que quepan más bienes por hoja sin cambiar letra ni columnas */
+            padding: 2px 4px;
             text-align: center;
             vertical-align: top;
+        }
+        .main-table th, .main-table td {
+            line-height: 1.15;
         }
         .text-left { text-align: left; }
         .text-right { text-align: right; }
@@ -203,7 +207,8 @@
             <tr>
                 <td style="width: 40%; text-align: center;">
                     <div style="margin-bottom: 2px;">f. ________________________________________</div>
-                    <div>{{ auth()->user()->name }}</div>
+                    {{-- Firma siempre el encargado vigente, sin importar quién imprime --}}
+                    <div>{{ optional(optional($manager ?? null)->civilServant)->name }}</div>
                     <div>Encargado(a) de la Unidad de Activos</div>
                 </td>
                 <td style="width: 20%;"></td>

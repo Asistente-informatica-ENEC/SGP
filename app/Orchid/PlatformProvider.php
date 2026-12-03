@@ -20,7 +20,7 @@ class PlatformProvider extends OrchidServiceProvider
     public function menu(): array
     {
         return [
-            // ── Módulos operativos (visibles para admin Y encargado) ──────────
+            // ── Módulos operativos (admin, encargado y asistente; mal estado solo admin y encargado) ──
             Menu::make('Funcionarios')
                 ->icon('bs.people')
                 ->route('platform.civil_servant.list')
@@ -52,7 +52,7 @@ class PlatformProvider extends OrchidServiceProvider
                 ->route('platform.bad_condition_card.list')
                 ->permission('sgp.bad_condition.view'),
 
-            // ── Sección solo encargado: su propio perfil ──────────────────────
+            // ── Mi cuenta ─────────────────────────────────────────────────────
             Menu::make('Mi Perfil')
                 ->icon('bs.person-circle')
                 ->route('platform.profile')
@@ -85,6 +85,11 @@ class PlatformProvider extends OrchidServiceProvider
                 ->addPermission('sgp.reports.view', 'Reportes')
                 ->addPermission('sgp.bad_condition.view', 'Bienes en Mal Estado')
                 ->addPermission('sgp.profile.view', 'Mi Perfil'),
+
+            ItemPermission::group('SGP · Acciones del encargado')
+                ->addPermission('sgp.assets.write_off', 'Marcar bienes DE BAJA o SUSTRAÍDO')
+                ->addPermission('sgp.assets.delete', 'Eliminar bienes')
+                ->addPermission('sgp.responsability_cards.delete', 'Eliminar tarjetas de asignación y descargo'),
 
             ItemPermission::group(__('System'))
                 ->addPermission('platform.systems.roles', __('Roles'))

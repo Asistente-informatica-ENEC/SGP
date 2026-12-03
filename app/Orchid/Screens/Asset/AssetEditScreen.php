@@ -2,6 +2,7 @@
 
 namespace App\Orchid\Screens\Asset;
 
+use App\Services\FixedAssetsManager;
 use App\Models\Asset;
 use Illuminate\Http\Request;
 use Orchid\Screen\Actions\Button;
@@ -10,6 +11,11 @@ use Orchid\Support\Facades\Alert;
 
 class AssetEditScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.assets.view'];
+    }
+
     /**
      * @var Asset
      */
@@ -53,7 +59,7 @@ class AssetEditScreen extends Screen
                 ->icon('bs.trash')
                 ->method('remove')
                 ->confirm('¿Está seguro de que desea eliminar este bien del sistema? Esta acción no se puede deshacer.')
-                ->canSee($this->asset->exists),
+                ->canSee($this->asset->exists && (bool) auth()->user()?->hasAccess('sgp.assets.delete')),
         ];
     }
 
@@ -81,9 +87,11 @@ class AssetEditScreen extends Screen
         ]);
 
         $data = $request->get('asset');
-        
+
         if (!$asset->exists) {
             $data['state'] = 'DISPONIBLE';
+        } else {
+            $this->ensureManualStateChangeAllowed($asset, mb_strtoupper((string) ($data['state'] ?? $asset->state)));
         }
 
         $asset->fill($data)->save();
@@ -93,8 +101,50 @@ class AssetEditScreen extends Screen
         return redirect()->route('platform.asset.list');
     }
 
+    /**
+     * ASIGNADO y EN MAL ESTADO solo se obtienen con tarjetas, y un bien asignado
+     * o en mal estado solo vuelve a DISPONIBLE mediante un descargo. A mano solo
+     * se permite marcar DE BAJA o SUSTRAÍDO (o revertir esos estados).
+     */
+    private function ensureManualStateChangeAllowed(Asset $asset, string $newState): void
+    {
+        if ($newState === $asset->state) {
+            return;
+        }
+
+        if (in_array($newState, ['ASIGNADO', 'EN MAL ESTADO'], true)) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => "El estado {$newState} solo se asigna mediante una tarjeta de responsabilidad o de mal estado.",
+            ]);
+        }
+
+        $touchesWriteOff = in_array($newState, FixedAssetsManager::WRITE_OFF_STATES, true)
+            || in_array($asset->state, FixedAssetsManager::WRITE_OFF_STATES, true);
+
+        if ($touchesWriteOff && !auth()->user()?->hasAccess('sgp.assets.write_off')) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => 'Solo el encargado de activos fijos puede marcar un bien DE BAJA o SUSTRAÍDO, o revertir esos estados.',
+            ]);
+        }
+
+        if ($newState === 'DISPONIBLE' && in_array($asset->state, ['ASIGNADO', 'EN MAL ESTADO'], true)) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => "El bien está {$asset->state}. Para dejarlo DISPONIBLE registre un descargo desde Bienes o desde el Kardex del funcionario.",
+            ]);
+        }
+    }
+
     public function remove(Asset $asset)
     {
+        abort_unless(auth()->user()?->hasAccess('sgp.assets.delete'), 403);
+
+        // Un bien que ya aparece en tarjetas conserva su historial; no se elimina
+        if ($asset->assignments()->exists()) {
+            Alert::warning("No se puede eliminar el bien {$asset->sicoin}: ya aparece en tarjetas de responsabilidad. Si salió del inventario, cambie su estado a DE BAJA o SUSTRAÍDO.");
+
+            return redirect()->route('platform.asset.edit', $asset);
+        }
+
         $asset->delete();
 
         Alert::info('Bien eliminado del sistema.');

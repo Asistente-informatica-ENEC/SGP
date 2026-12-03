@@ -22,6 +22,11 @@ use Orchid\Screen\Actions\DropDown;
 
 class CivilServantListScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.civil_servants.view'];
+    }
+
     /**
      * @var string
      */

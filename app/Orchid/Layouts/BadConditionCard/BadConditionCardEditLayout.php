@@ -24,12 +24,9 @@ class BadConditionCardEditLayout extends Rows
                 ->fromModel(CivilServant::class, 'name')
                 ->title('Encargado Responsable')
                 ->required()
-                ->help('Seleccione al encargado de activos fijos que firma la tarjeta.'),
+                ->help('Por defecto, el encargado de activos fijos vigente.'),
 
-            Input::make('responsabilityCard.assignment_code')
-                ->title('Tarjeta')
-                ->placeholder('Ej: No. 100')
-                ->required(),
+            $this->assignmentCodeField(),
 
             DateTimer::make('responsabilityCard.assign_date')
                 ->title('Fecha de Emisión')
@@ -37,5 +34,26 @@ class BadConditionCardEditLayout extends Rows
                 ->format('Y-m-d')
                 ->required(),
         ];
+    }
+
+    /**
+     * El número se ingresa a mano; en tarjetas nuevas se muestra el siguiente
+     * número libre como sugerencia, sin rellenar el campo.
+     */
+    private function assignmentCodeField(): Input
+    {
+        $field = Input::make('responsabilityCard.assignment_code')
+            ->title('Tarjeta')
+            ->required();
+
+        $suggested = $this->query->get('suggestedCode');
+
+        if (!$suggested) {
+            return $field->placeholder('Ej: No. 100');
+        }
+
+        return $field
+            ->placeholder('Sugerido: ' . $suggested)
+            ->help("Siguiente número disponible para bienes en mal estado: <strong>{$suggested}</strong>. Escríbalo para confirmarlo; si los bienes no caben en una hoja, las siguientes tarjetas tomarán los números consecutivos.");
     }
 }

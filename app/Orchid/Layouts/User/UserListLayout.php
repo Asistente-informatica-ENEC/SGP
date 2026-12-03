@@ -46,6 +46,13 @@ class UserListLayout extends Table
                         'user' => $user->id,
                     ])),
 
+            TD::make('roles', 'Rol')
+                ->render(fn (User $user) => e($user->roles->pluck('name')->implode(', ')) .
+                    ($user->is_asset_manager ? ' <span class="badge bg-success ms-1">Encargado vigente</span>' : '')),
+
+            TD::make('civil_servant_id', 'Funcionario')
+                ->render(fn (User $user) => e(optional($user->civilServant)->name ?? '—')),
+
             TD::make('created_at', __('Created'))
                 ->usingComponent(DateTimeSplit::class)
                 ->align(TD::ALIGN_RIGHT)

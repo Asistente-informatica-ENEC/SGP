@@ -19,6 +19,11 @@ use App\Models\CivilServant;
 
 class ReportBuilderScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.reports.view'];
+    }
+
     public function query(): iterable
     {
         return [];
@@ -59,7 +64,7 @@ class ReportBuilderScreen extends Screen
                     ->help('Seleccione la fuente principal del reporte.'),
 
                 Select::make('columns')
-                    ->options($allColumns)
+                    ->options($this->flattenColumnOptions($allColumns))
                     ->multiple()
                     ->title('Columnas a Incluir')
                     ->help('Seleccione las columnas que desea. Organizadas por origen.'),
@@ -149,7 +154,7 @@ class ReportBuilderScreen extends Screen
             'groupBy' => $groupBy,
         ]);
 
-        return response()->streamDownload(fn () => print($pdf->stream()), 'reporte_personalizado.pdf');
+        return $pdf->download('reporte_personalizado.pdf');
     }
 
     public function exportBuilderExcel(Request $request)
@@ -268,6 +273,21 @@ class ReportBuilderScreen extends Screen
         ];
     }
 
+    /**
+     * El Select de Orchid no admite grupos de opciones: se aplanan con el
+     * origen como prefijo (ej. "Bienes · SICOIN").
+     */
+    private function flattenColumnOptions(array $groupedColumns): array
+    {
+        $options = [];
+        foreach ($groupedColumns as $group => $columns) {
+            foreach ($columns as $key => $label) {
+                $options[$key] = "{$group} · {$label}";
+            }
+        }
+        return $options;
+    }
+
     private function getColumnLabels(): array
     {
         $labels = [];
@@ -292,12 +312,12 @@ class ReportBuilderScreen extends Screen
             'asset.date' => fn($row) => $row->date ? ($row->date instanceof \Carbon\Carbon ? $row->date->format('d-m-Y') : $row->date) : '',
             'asset.civil_servant' => fn($row) => $row->latestAssignment?->responsabilityCard?->civilServant->name ?? '',
             'asset.card_code' => fn($row) => $row->latestAssignment?->responsabilityCard ? 'No. ' . $row->latestAssignment->responsabilityCard->formatted_code : '',
-            'asset.card_type' => fn($row) => ($row->latestAssignment?->responsabilityCard?->type ?? '') === 'mal_estado' ? 'Mal Estado' : (($row->latestAssignment?->responsabilityCard?->type ?? '') === 'descargo' ? 'Descargo' : 'Asignación'),
+            'asset.card_type' => fn($row) => self::cardTypeLabel($row->latestAssignment?->responsabilityCard?->type),
             'asset.unit' => fn($row) => $row->latestAssignment?->responsabilityCard?->civilServant->unit ?? '',
             'asset.sede' => fn($row) => $row->latestAssignment?->responsabilityCard?->civilServant->sede ?? '',
 
             'card.code' => fn($row) => 'No. ' . ($row->formatted_code ?? ''),
-            'card.type' => fn($row) => match ($row->type ?? '') { 'asignacion' => 'Asignación', 'descargo' => 'Descargo', 'mal_estado' => 'Mal Estado', default => $row->type ?? '' },
+            'card.type' => fn($row) => self::cardTypeLabel($row->type),
             'card.assign_name' => fn($row) => $row->assign_name ?? '',
             'card.role' => fn($row) => $row->role ?? '',
             'card.assign_date' => fn($row) => $row->assign_date ? $row->assign_date->format('d-m-Y') : '',
@@ -317,7 +337,7 @@ class ReportBuilderScreen extends Screen
             'cs.asset_count' => fn($row) => (string) $row->responsabilityCards->loadMissing('assignments')->sum(fn($c) => $c->assignments->count()),
 
             'mov.date' => fn($row) => $row->date ? $row->date->format('d-m-Y H:i') : '',
-            'mov.type' => fn($row) => ($row->responsabilityCard->type ?? '') === 'descargo' ? 'Descargo' : 'Asignación',
+            'mov.type' => fn($row) => self::cardTypeLabel($row->responsabilityCard->type ?? null),
             'mov.observation' => fn($row) => $row->observation ?? '',
             'mov.sicoin' => fn($row) => $row->asset->sicoin ?? '',
             'mov.asset_description' => fn($row) => $row->asset->description ?? '',
@@ -400,6 +420,10 @@ class ReportBuilderScreen extends Screen
         return $query->get();
     }
 
+    /**
+     * Tarjetas: fechas sobre la fecha de asignación; estado y categoría sobre
+     * los bienes que contiene la tarjeta.
+     */
     private function queryCards(array $filters): \Illuminate\Support\Collection
     {
         $query = ResponsabilityCard::with('civilServant', 'assignments.asset');
@@ -407,10 +431,23 @@ class ReportBuilderScreen extends Screen
         if (!empty($filters['civil_servant_id'])) {
             $query->where('civil_servant_id', $filters['civil_servant_id']);
         }
+        if (!empty($filters['date_from'])) {
+            $query->whereDate('assign_date', '>=', $filters['date_from']);
+        }
+        if (!empty($filters['date_to'])) {
+            $query->whereDate('assign_date', '<=', $filters['date_to']);
+        }
+        if (!empty($filters['state']) || !empty($filters['category'])) {
+            $query->whereHas('assignments.asset', fn ($q) => $this->applyAssetFilters($q, $filters));
+        }
 
-        return $query->get();
+        return $query->orderBy('id')->get();
     }
 
+    /**
+     * Funcionarios: con tarjetas emitidas en el rango de fechas y con bienes
+     * del estado o categoría indicados.
+     */
     private function queryCivilServants(array $filters): \Illuminate\Support\Collection
     {
         $query = CivilServant::with('position', 'responsabilityCards.assignments');
@@ -418,8 +455,21 @@ class ReportBuilderScreen extends Screen
         if (!empty($filters['civil_servant_id'])) {
             $query->where('id', $filters['civil_servant_id']);
         }
+        if (!empty($filters['date_from']) || !empty($filters['date_to'])) {
+            $query->whereHas('responsabilityCards', function ($q) use ($filters) {
+                if (!empty($filters['date_from'])) {
+                    $q->whereDate('assign_date', '>=', $filters['date_from']);
+                }
+                if (!empty($filters['date_to'])) {
+                    $q->whereDate('assign_date', '<=', $filters['date_to']);
+                }
+            });
+        }
+        if (!empty($filters['state']) || !empty($filters['category'])) {
+            $query->whereHas('responsabilityCards.assignments.asset', fn ($q) => $this->applyAssetFilters($q, $filters));
+        }
 
-        return $query->get();
+        return $query->orderBy('name')->get();
     }
 
     private function queryMovements(array $filters): \Illuminate\Support\Collection
@@ -435,15 +485,38 @@ class ReportBuilderScreen extends Screen
         if (!empty($filters['civil_servant_id'])) {
             $query->whereHas('responsabilityCard', fn($q) => $q->where('civil_servant_id', $filters['civil_servant_id']));
         }
+        if (!empty($filters['state']) || !empty($filters['category'])) {
+            $query->whereHas('asset', fn ($q) => $this->applyAssetFilters($q, $filters));
+        }
 
-        return $query->orderBy('date', 'asc')->get();
+        return $query->orderBy('date', 'asc')->orderBy('id', 'asc')->get();
+    }
+
+    private function applyAssetFilters($query, array $filters): void
+    {
+        if (!empty($filters['state'])) {
+            $query->where('state', $filters['state']);
+        }
+        if (!empty($filters['category'])) {
+            $query->where('category', $filters['category']);
+        }
+    }
+
+    private static function cardTypeLabel(?string $type): string
+    {
+        return match ($type) {
+            'asignacion' => 'Asignación',
+            'descargo' => 'Descargo',
+            'mal_estado' => 'Mal Estado',
+            default => $type ?? '',
+        };
     }
 
     private function getGroupValue($row, string $groupBy): string
     {
         return match ($groupBy) {
-            'state' => $row->state ?? 'Sin Estado',
-            'category' => $row->category ?? 'Sin Categoría',
+            'state' => ($row instanceof Assignment ? $row->asset?->state : $row->state) ?? 'Sin Estado',
+            'category' => ($row instanceof Assignment ? $row->asset?->category : $row->category) ?? 'Sin Categoría',
             'civil_servant' => match (true) {
                 $row instanceof \App\Models\CivilServant => $row->name ?? 'Sin Nombre',
                 $row instanceof \App\Models\ResponsabilityCard => $row->civilServant->name ?? 'Sin Funcionario',

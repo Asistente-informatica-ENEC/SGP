@@ -20,6 +20,8 @@ use Orchid\Screen\TD;
 use Orchid\Screen\Fields\Group;
 use Orchid\Support\Color;
 use Illuminate\Support\Facades\DB;
+use App\Services\FixedAssetsManager;
+use App\Services\ResponsabilityCardService;
 
 class CivilServantKardexScreen extends Screen
 {
@@ -67,6 +69,11 @@ class CivilServantKardexScreen extends Screen
             'activeAssets'       => $activeAssets,
             'badConditionAssets' => $badConditionAssets,
         ];
+    }
+
+    public function permission(): ?iterable
+    {
+        return ['sgp.civil_servants.view'];
     }
 
     public function name(): ?string
@@ -151,7 +158,7 @@ class CivilServantKardexScreen extends Screen
                         ->placeholder('Ej. Equipo dañado, deterioro por uso, etc.')
                         ->required()
                         ->maxlength(100)
-                        ->help('El bien será descargado del funcionario actual y asignado en una tarjeta de mal estado a nombre del encargado de activos fijos.'),
+                        ->help('El bien será descargado del funcionario actual y asignado en una tarjeta de mal estado a nombre del encargado de activos fijos vigente.'),
                 ]),
             ])->async('asyncDischargeData')
               ->title('Descargar Bien por Mal Estado')
@@ -167,44 +174,12 @@ class CivilServantKardexScreen extends Screen
     }
 
     /**
-     * Genera el siguiente código correlativo global.
-     * asginacion y descargo comparten secuencia; mal_estado y otros tipos
-     * tienen su propia secuencia global.
+     * Siguiente número de tarjeta. Asignación y descargo comparten secuencia;
+     * mal estado tiene la suya (ver ResponsabilityCardService::sequenceTypes).
      */
     private function generateNextAssignmentCodeForServant(int $civilServantId, ?string $type = null): string
     {
-        if ($type === 'descargo' || $type === 'asignacion') {
-            $lastCard = ResponsabilityCard::whereIn('type', ['asignacion', 'descargo'])
-                ->orderBy('id', 'desc')->first();
-        } elseif ($type !== null) {
-            $lastCard = ResponsabilityCard::where('type', $type)
-                ->orderBy('id', 'desc')->first();
-        } else {
-            $lastCard = ResponsabilityCard::orderBy('id', 'desc')->first();
-        }
-
-        $newCode = '1';
-        if ($lastCard && $lastCard->assignment_code) {
-            $newCode = (string) (((int) $lastCard->assignment_code) + 1);
-        }
-
-        if ($type === 'descargo' || $type === 'asignacion') {
-            while (ResponsabilityCard::whereIn('type', ['asignacion', 'descargo'])
-                ->where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        } elseif ($type !== null) {
-            while (ResponsabilityCard::where('type', $type)
-                ->where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        } else {
-            while (ResponsabilityCard::where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        }
-
-        return $newCode;
+        return app(ResponsabilityCardService::class)->nextCode($type ?? 'asignacion');
     }
 
     /**
@@ -217,7 +192,13 @@ class CivilServantKardexScreen extends Screen
             'observation' => 'required|string|max:100',
         ]);
 
-        $asset = Asset::findOrFail($request->input('discharge_asset_id'));
+        $asset = Asset::with('latestAssignment.responsabilityCard')->findOrFail($request->input('discharge_asset_id'));
+
+        if (!app(ResponsabilityCardService::class)->isCurrentlyAssignedTo($asset, $civilServant->id)) {
+            throw ValidationException::withMessages([
+                'observation' => 'El bien ' . $asset->sicoin . ' no está asignado actualmente a ' . $civilServant->name . '.',
+            ]);
+        }
 
         $result = DB::transaction(function () use ($civilServant, $asset, $request) {
             $newCode = $this->generateNextAssignmentCodeForServant($civilServant->id, 'descargo');
@@ -252,26 +233,35 @@ class CivilServantKardexScreen extends Screen
 
     /**
      * Descarga por mal estado: el bien se descarga del funcionario actual y se asigna
-     * a una tarjeta de mal estado a nombre del encargado de activos fijos (usuario en sesión).
+     * a una tarjeta de mal estado a nombre del encargado de activos fijos vigente.
      */
     public function dischargeAssetBadCondition(CivilServant $civilServant, Request $request)
     {
+        // Solo el encargado de activos fijos maneja el inventario de bienes en mal estado
+        abort_unless($request->user()?->hasAccess('sgp.bad_condition.view'), 403);
+
         $request->validate([
             'discharge_asset_id' => 'required|exists:assets,id',
             'observation' => 'required|string|max:100',
         ]);
 
-        // Buscar el funcionario correspondiente al usuario autenticado
-        $currentUser = $request->user();
-        $encargado = CivilServant::where('name', $currentUser->name)->first();
+        // Los bienes en mal estado quedan a nombre del encargado vigente, no de quien opera
+        $manager = app(FixedAssetsManager::class);
+        $encargado = $manager->currentServant();
 
         if (!$encargado) {
             throw ValidationException::withMessages([
-                'observation' => 'No se encontró un registro de funcionario con el nombre "' . $currentUser->name . '". El administrador debe crear el funcionario correspondiente al usuario encargado de activos fijos antes de poder realizar esta operación.',
+                'observation' => $manager->missingMessage(),
             ]);
         }
 
-        $asset = Asset::findOrFail($request->input('discharge_asset_id'));
+        $asset = Asset::with('latestAssignment.responsabilityCard')->findOrFail($request->input('discharge_asset_id'));
+
+        if (!app(ResponsabilityCardService::class)->isCurrentlyAssignedTo($asset, $civilServant->id)) {
+            throw ValidationException::withMessages([
+                'observation' => 'El bien ' . $asset->sicoin . ' no está asignado actualmente a ' . $civilServant->name . '.',
+            ]);
+        }
 
         $result = DB::transaction(function () use ($civilServant, $encargado, $asset, $request) {
             // 1. Generar tarjeta de descargo para el funcionario original (filtrando solo por tipo 'descargo')

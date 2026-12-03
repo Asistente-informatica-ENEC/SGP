@@ -8,6 +8,11 @@ use Orchid\Screen\Screen;
 
 class PositionListScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.positions.view'];
+    }
+
     /**
      * Fetch data to be displayed on the screen.
      *

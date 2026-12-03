@@ -42,7 +42,18 @@ class User extends Authenticatable
         'permissions'          => 'array',
         'email_verified_at'    => 'datetime',
         'must_change_password' => 'boolean',
+        'is_asset_manager'     => 'boolean',
     ];
+
+    /**
+     * Funcionario al que corresponde esta cuenta (para firmas y tarjetas).
+     * civil_servant_id e is_asset_manager no son asignables en masa: solo se
+     * cambian desde la edición de usuarios.
+     */
+    public function civilServant()
+    {
+        return $this->belongsTo(CivilServant::class);
+    }
 
     /**
      * Auto-clear the must_change_password flag when the password is updated.

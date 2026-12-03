@@ -22,6 +22,8 @@ use Orchid\Screen\Layouts\Modal;
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use App\Services\FixedAssetsManager;
+use App\Services\ResponsabilityCardService;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\Log;
 
@@ -32,6 +34,11 @@ use Orchid\Support\Facades\Alert;
 
 class AssetListScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.assets.view'];
+    }
+
     public function name(): ?string
     {
         return 'Inventario de Bienes';
@@ -65,7 +72,8 @@ class AssetListScreen extends Screen
                         ->modal('batchDischargeBadConditionModal')
                         ->method('batchDischargeBadCondition')
                         ->id('batch-discharge-bad-condition-btn')
-                        ->title('Descarga por Mal Estado'),
+                        ->title('Descarga por Mal Estado')
+                        ->canSee((bool) auth()->user()?->hasAccess('sgp.bad_condition.view')),
                 ]),
 
             \Orchid\Screen\Actions\DropDown::make('Acciones')
@@ -282,14 +290,33 @@ class AssetListScreen extends Screen
             'importFile' => 'required|file|mimes:xlsx,xls,csv',
         ]);
 
-        $import = new AssetImport();
+        $import = new AssetImport((bool) $request->user()?->hasAccess('sgp.assets.write_off'));
         Excel::import($import, $request->file('importFile'));
 
-        Alert::info(sprintf(
+        $message = sprintf(
             'Importación de bienes finalizada. Nuevos registros: %d. Registros actualizados: %d.',
             $import->imported,
             $import->updated
-        ));
+        );
+
+        if ($import->statesKept > 0) {
+            $message .= sprintf(
+                ' En %d bien(es) asignados o en mal estado se conservó el estado actual, porque solo cambia mediante tarjetas.',
+                $import->statesKept
+            );
+        }
+
+        if ($import->errors) {
+            $shown = array_slice($import->errors, 0, 10);
+            $more = count($import->errors) - count($shown);
+
+            Alert::warning(
+                $message . ' Se omitieron ' . count($import->errors) . ' fila(s) con errores: '
+                . implode(' ', $shown) . ($more > 0 ? " (y {$more} más)" : '')
+            );
+        } else {
+            Alert::info($message);
+        }
 
         return redirect()->route('platform.asset.list');
     }
@@ -379,7 +406,7 @@ class AssetListScreen extends Screen
             $parts = [];
             if (!empty($result['descargoCards'])) {
                 foreach ($result['descargoCards'] as $dc) {
-                    $parts[] = "Descargo No. {$dc['code']} para {$dc['servant']}";
+                    $parts[] = "Descargo(s) No. {$dc['code']} para {$dc['servant']}";
                 }
             }
             $message = 'Descarga a disponible procesada correctamente. ' . implode('. ', $parts) . '.';
@@ -394,6 +421,9 @@ class AssetListScreen extends Screen
 
     public function batchDischargeBadCondition(Request $request)
     {
+        // Solo el encargado de activos fijos maneja el inventario de bienes en mal estado
+        abort_unless($request->user()?->hasAccess('sgp.bad_condition.view'), 403);
+
         Log::info('batchDischargeBadCondition called', ['user_id' => $request->user()?->id ?? null]);
 
         Log::info('batchDischargeBadCondition raw input', [
@@ -411,12 +441,13 @@ class AssetListScreen extends Screen
 
         $assetIds = $request->input('selected_asset_ids_bad_condition');
         $observations = $request->input('observations_bad_condition', []);
-        $currentUser = $request->user();
+        // Los bienes en mal estado quedan a nombre del encargado vigente, no de quien opera
+        $manager = app(FixedAssetsManager::class);
+        $encargado = $manager->currentServant();
 
-        $encargado = CivilServant::where('name', $currentUser->name)->first();
         if (!$encargado) {
             throw ValidationException::withMessages([
-                'selected_asset_ids_bad_condition' => 'No se encontró el funcionario encargado de activos fijos.',
+                'selected_asset_ids_bad_condition' => $manager->missingMessage(),
             ]);
         }
 
@@ -445,7 +476,7 @@ class AssetListScreen extends Screen
             $parts = [];
             if (!empty($result['descargoCards'])) {
                 foreach ($result['descargoCards'] as $dc) {
-                    $parts[] = "Descargo No. {$dc['code']} para {$dc['servant']}";
+                    $parts[] = "Descargo(s) No. {$dc['code']} para {$dc['servant']}";
                 }
             }
             if (!empty($result['malEstadoCards'])) {
@@ -463,51 +494,22 @@ class AssetListScreen extends Screen
     }
 
     /**
-     * Procesa descarga de activos ASIGNADO agrupados por funcionario
+     * Procesa descarga de activos ASIGNADO agrupados por funcionario.
+     * Cada funcionario recibe una o más constancias de descargo (una por hoja).
      */
     private function processBatchDischargeNormal($assignedAssets, $observations): array
     {
+        $cards = app(ResponsabilityCardService::class);
         $descargoCards = [];
 
-        $groupedByServant = $assignedAssets->groupBy(function ($asset) {
-            return $asset->latestAssignment?->responsabilityCard?->civil_servant_id ?? 'unknown';
-        });
+        foreach ($this->groupByCurrentServant($assignedAssets) as [$servant, $groupAssets]) {
+            $assetIds = $groupAssets->pluck('id')->all();
+            $codes = $cards->issueCards($servant, 'descargo', $assetIds, $observations);
 
-        foreach ($groupedByServant as $servantId => $groupAssets) {
-            if ($servantId === 'unknown') {
-                continue;
-            }
-
-            $servant = CivilServant::find($servantId);
-            if (!$servant) {
-                continue;
-            }
-
-            $descargoCode = $this->generateNextAssignmentCodeForServant($servantId, 'descargo');
-
-            $descargoCard = ResponsabilityCard::create([
-                'civil_servant_id' => $servantId,
-                'assign_name' => $servant->name,
-                'role' => $servant->position?->name ?? 'Sin Puesto',
-                'assignment_code' => $descargoCode,
-                'type' => 'descargo',
-                'assign_date' => now(),
-                'update_date' => now(),
-            ]);
-
-            foreach ($groupAssets as $asset) {
-                Assignment::create([
-                    'responsability_card_id' => $descargoCard->id,
-                    'asset_id' => $asset->id,
-                    'observation' => $observations[$asset->id] ?? '',
-                    'date' => now(),
-                ]);
-
-                $asset->update(['state' => 'DISPONIBLE']);
-            }
+            Asset::whereIn('id', $assetIds)->update(['state' => 'DISPONIBLE']);
 
             $descargoCards[] = [
-                'code' => $descargoCode,
+                'code' => implode(', ', $codes),
                 'servant' => $servant->name,
             ];
         }
@@ -517,9 +519,9 @@ class AssetListScreen extends Screen
 
     /**
      * Procesa descarga de activos en mal estado:
-     * 1. Crea tarjeta de descargo para cada funcionario original
+     * 1. Crea constancias de descargo para cada funcionario original (una por hoja)
      * 2. Cambia estado a EN MAL ESTADO
-     * 3. Crea tarjetas de mal estado para el encargado de activos fijos
+     * 3. Crea tarjetas de mal estado para el encargado de activos fijos (una por hoja)
      *
      * @return array Información de las tarjetas generadas
      */
@@ -529,104 +531,23 @@ class AssetListScreen extends Screen
             throw new \Exception('Encargado de activos fijos no definido.');
         }
 
-        $assetIds = $badConditionAssets->pluck('id')->toArray();
+        $cards = app(ResponsabilityCardService::class);
+        $assetIds = $badConditionAssets->pluck('id')->all();
         $descargoCards = [];
-        $malEstadoCodes = [];
 
-        // 1. Agrupar bienes por funcionario actual y crear tarjeta de descargo por cada uno
-        $groupedByServant = $badConditionAssets->groupBy(function ($asset) {
-            return $asset->latestAssignment?->responsabilityCard?->civil_servant_id ?? 'unknown';
-        });
-
-        foreach ($groupedByServant as $servantId => $groupAssets) {
-            if ($servantId === 'unknown') continue;
-
-            $servant = CivilServant::find($servantId);
-            if (!$servant) continue;
-
-            $descargoCode = $this->generateNextAssignmentCodeForServant($servantId, 'descargo');
-
-            $descargoCard = ResponsabilityCard::create([
-                'civil_servant_id' => $servantId,
-                'assign_name' => $servant->name,
-                'role' => $servant->position?->name ?? 'Sin Puesto',
-                'assignment_code' => $descargoCode,
-                'type' => 'descargo',
-                'assign_date' => now(),
-                'update_date' => now(),
-            ]);
-
-            foreach ($groupAssets as $asset) {
-                Assignment::create([
-                    'responsability_card_id' => $descargoCard->id,
-                    'asset_id' => $asset->id,
-                    'observation' => $observations[$asset->id] ?? '',
-                    'date' => now(),
-                ]);
-            }
+        foreach ($this->groupByCurrentServant($badConditionAssets) as [$servant, $groupAssets]) {
+            $codes = $cards->issueCards($servant, 'descargo', $groupAssets->pluck('id')->all(), $observations);
 
             $descargoCards[] = [
-                'code' => $descargoCode,
+                'code' => implode(', ', $codes),
                 'servant' => $servant->name,
             ];
         }
 
-        // 2. Cambiar estado a EN MAL ESTADO
         Asset::whereIn('id', $assetIds)->update(['state' => 'EN MAL ESTADO']);
 
-        // 3. Crear tarjetas de mal estado para el encargado (empaquetado inteligente)
-        $assets = Asset::whereIn('id', $assetIds)->get()->keyBy('id');
-        $chunks = [];
-        $currentChunk = [];
-        $currentLines = 0;
-        $maxLines = 18;
-
-        foreach ($assetIds as $id) {
-            if (!isset($assets[$id])) continue;
-            $asset = $assets[$id];
-            $lines = ceil(mb_strlen($asset->description ?? '') / 80) + 1;
-
-            if ($currentLines + $lines > $maxLines && count($currentChunk) > 0) {
-                $chunks[] = $currentChunk;
-                $currentChunk = [];
-                $currentLines = 0;
-            }
-
-            $currentChunk[] = $id;
-            $currentLines += $lines;
-        }
-        if (!empty($currentChunk)) {
-            $chunks[] = $currentChunk;
-        }
-
-        $currentCode = $this->generateNextAssignmentCodeForServant($encargado->id, 'mal_estado');
-
-        foreach ($chunks as $index => $chunkAssetIds) {
-            if ($index > 0) {
-                $currentCode = (string) (((int) $currentCode) + 1);
-            }
-
-            $malEstadoCard = ResponsabilityCard::create([
-                'civil_servant_id' => $encargado->id,
-                'assign_name' => $encargado->name,
-                'role' => $encargado->position?->name ?? 'Sin Puesto',
-                'assignment_code' => $currentCode,
-                'type' => 'mal_estado',
-                'assign_date' => now(),
-                'update_date' => now(),
-            ]);
-
-            foreach ($chunkAssetIds as $aId) {
-                Assignment::create([
-                    'responsability_card_id' => $malEstadoCard->id,
-                    'asset_id' => $aId,
-                    'date' => now(),
-                    'observation' => $observations[$aId] ?? '',
-                ]);
-            }
-
-            $malEstadoCodes[] = $currentCode;
-        }
+        $encargado->loadMissing('position');
+        $malEstadoCodes = $cards->issueCards($encargado, 'mal_estado', $assetIds, $observations);
 
         return [
             'descargoCards' => $descargoCards,
@@ -637,43 +558,33 @@ class AssetListScreen extends Screen
     }
 
     /**
-     * Genera el siguiente código correlativo global.
-     * asginacion y descargo comparten secuencia; mal_estado y otros tipos
-     * tienen su propia secuencia global.
+     * Agrupa los bienes por el funcionario que los tiene asignados actualmente.
+     *
+     * @return array<int, array{0: CivilServant, 1: \Illuminate\Support\Collection}>
+     */
+    private function groupByCurrentServant($assets): array
+    {
+        $groups = [];
+
+        $grouped = $assets->groupBy(fn ($asset) => $asset->latestAssignment?->responsabilityCard?->civil_servant_id ?? 'unknown');
+
+        foreach ($grouped as $servantId => $groupAssets) {
+            $servant = $servantId === 'unknown' ? null : CivilServant::with('position')->find($servantId);
+
+            if ($servant) {
+                $groups[] = [$servant, $groupAssets];
+            }
+        }
+
+        return $groups;
+    }
+
+    /**
+     * Siguiente número de tarjeta. Asignación y descargo comparten secuencia;
+     * mal estado tiene la suya (ver ResponsabilityCardService::sequenceTypes).
      */
     private function generateNextAssignmentCodeForServant(int $civilServantId, ?string $type = null): string
     {
-        if ($type === 'descargo' || $type === 'asignacion') {
-            $lastCard = ResponsabilityCard::whereIn('type', ['asignacion', 'descargo'])
-                ->orderBy('id', 'desc')->first();
-        } elseif ($type !== null) {
-            $lastCard = ResponsabilityCard::where('type', $type)
-                ->orderBy('id', 'desc')->first();
-        } else {
-            $lastCard = ResponsabilityCard::orderBy('id', 'desc')->first();
-        }
-
-        $newCode = '1';
-        if ($lastCard && $lastCard->assignment_code) {
-            $newCode = (string) (((int) $lastCard->assignment_code) + 1);
-        }
-
-        if ($type === 'descargo' || $type === 'asignacion') {
-            while (ResponsabilityCard::whereIn('type', ['asignacion', 'descargo'])
-                ->where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        } elseif ($type !== null) {
-            while (ResponsabilityCard::where('type', $type)
-                ->where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        } else {
-            while (ResponsabilityCard::where('assignment_code', $newCode)->exists()) {
-                $newCode = (string) (((int) $newCode) + 1);
-            }
-        }
-
-        return $newCode;
+        return app(ResponsabilityCardService::class)->nextCode($type ?? 'asignacion');
     }
 }

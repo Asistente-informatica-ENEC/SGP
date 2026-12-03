@@ -11,7 +11,7 @@ use Orchid\Screen\Screen;
 use Illuminate\Http\Request;
 use Orchid\Support\Facades\Alert;
 use App\Exports\ResponsabilityCardExport;
-use Barryvdh\DomPDF\Facade\Pdf;
+use App\Services\ResponsabilityCardService;
 use Orchid\Screen\Fields\Input;
 use Orchid\Screen\Fields\Group;
 use Orchid\Support\Color;
@@ -159,66 +159,25 @@ class ResponsabilityCardListScreen extends Screen
         return (new ResponsabilityCardExport($card))->download();
     }
 
+    public function permission(): ?iterable
+    {
+        return ['sgp.responsability_cards.view'];
+    }
+
     /**
      * @param ResponsabilityCard $card
      */
-    public function exportPdf(ResponsabilityCard $card)
+    public function exportPdf(ResponsabilityCard $card, ResponsabilityCardService $cards)
     {
-        $card->load(['civilServant.position', 'assignments.asset']);
-
-        // Cadena exclusiva de tarjetas normales (asignacion/descargo), excluyendo mal_estado
-        $normalTypes = ['asignacion', 'descargo'];
-
-        $vienenCard = ResponsabilityCard::where('civil_servant_id', $card->civil_servant_id)
-            ->whereIn('type', $normalTypes)
-            ->where('id', '<', $card->id)
-            ->orderBy('id', 'desc')
-            ->first();
-
-        $vanCard = ResponsabilityCard::where('civil_servant_id', $card->civil_servant_id)
-            ->whereIn('type', $normalTypes)
-            ->where('id', '>', $card->id)
-            ->orderBy('id', 'asc')
-            ->first();
-
-        // Calcular el Sumatorio Histórico de Vienen (solo tarjetas normales)
-        $vienenAmount = \App\Models\Assignment::whereHas('responsabilityCard', function($q) use ($card, $normalTypes) {
-            $q->where('civil_servant_id', $card->civil_servant_id)
-              ->whereIn('type', $normalTypes)
-              ->where('id', '<', $card->id);
-        })->with(['asset', 'responsabilityCard'])->get()->sum(function($assignment) {
-            $value = (float) optional($assignment->asset)->value;
-            return $assignment->responsabilityCard->type === 'descargo' ? -$value : $value;
-        });
-
-        // Sumar lo de esta tarjeta
-        $cardAmount = $card->assignments->sum(function($assignment) {
-            return (float) optional($assignment->asset)->value;
-        });
-
-        $vanAmount = $card->type === 'descargo' ? $vienenAmount - $cardAmount : $vienenAmount + $cardAmount;
-
-        $pdf = Pdf::loadView('pdf.responsability_card', [
-            'card' => $card,
-            'vienen' => $vienenCard ? 'TARJETA No. ' . $vienenCard->assignment_code : '...............',
-            'van'    => $vanCard ? 'TARJETA No. ' . $vanCard->assignment_code : '...............',
-            'vienenAmount' => $vienenAmount,
-            'vanAmount' => $vanAmount,
-        ])->setPaper(array(0, 0, 612, 936), 'landscape');
-
-        return $pdf->stream('Tarjeta_Responsabilidad_' . $card->assignment_code . '.pdf');
+        return $cards->pdf($card)->stream('Tarjeta_Responsabilidad_' . $card->assignment_code . '.pdf');
     }
 
-    public function remove(Request $request): void
+    public function remove(Request $request, ResponsabilityCardService $cards): void
     {
-        $card = ResponsabilityCard::findOrFail($request->get('id'));
-        
-        \Illuminate\Support\Facades\DB::transaction(function () use ($card) {
-            $assetIds = $card->assignments()->pluck('asset_id');
-            \App\Models\Asset::whereIn('id', $assetIds)->update(['state' => 'DISPONIBLE']);
-            $card->delete();
-        });
+        abort_unless($request->user()?->hasAccess('sgp.responsability_cards.delete'), 403);
 
-        Alert::info('La tarjeta de responsabilidad ha sido eliminada y sus bienes liberados.');
+        $cards->delete(ResponsabilityCard::findOrFail($request->get('id')));
+
+        Alert::info('La tarjeta ha sido eliminada. Los bienes que tenía vigentes volvieron a su estado anterior.');
     }
 }

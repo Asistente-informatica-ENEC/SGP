@@ -10,6 +10,11 @@ use Orchid\Support\Facades\Alert;
 
 class PositionEditScreen extends Screen
 {
+    public function permission(): ?iterable
+    {
+        return ['sgp.positions.view'];
+    }
+
     /**
      * @var Position
      */
