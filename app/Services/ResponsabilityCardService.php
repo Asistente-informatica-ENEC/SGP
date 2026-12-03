@@ -132,6 +132,7 @@ class ResponsabilityCardService
             $removed = array_values(array_diff($current->keys()->all(), $assetIds));
 
             $this->ensureAssetsCanBeAdded($type, $added);
+            $this->ensureNotPending($removed, 'assets');
 
             if ($removed) {
                 $held = $this->assetsHeldBy($card->id, $removed);
@@ -204,6 +205,8 @@ class ResponsabilityCardService
         DB::transaction(function () use ($card) {
             $assetIds = $card->assignments()->pluck('asset_id')->all();
             $held = $this->assetsHeldBy($card->id, $assetIds);
+
+            $this->ensureNotPending($held, 'card');
 
             $card->assignments()->delete();
             $card->delete();
@@ -333,6 +336,26 @@ class ResponsabilityCardService
         return $data;
     }
 
+    /**
+     * Un bien con descargo pendiente no se mueve hasta que se genere su tarjeta
+     * o se cancele el pendiente.
+     */
+    public function ensureNotPending(array $assetIds, string $errorKey): void
+    {
+        if (!$assetIds) {
+            return;
+        }
+
+        $sicoins = Asset::whereIn('id', $assetIds)->whereHas('pendingDischarge')->pluck('sicoin');
+
+        if ($sicoins->isNotEmpty()) {
+            throw ValidationException::withMessages([
+                $errorKey => 'Estos bienes tienen un descargo pendiente; genere su tarjeta o cancele el pendiente en "Descargos pendientes" antes de modificarlos: '
+                    . $sicoins->implode(', ') . '.',
+            ]);
+        }
+    }
+
     private function ensureAssetsCanBeAdded(string $type, array $assetIds): void
     {
         if (!$assetIds) {
@@ -364,25 +387,41 @@ class ResponsabilityCardService
 
     /**
      * Emite tarjetas nuevas (descargo o mal estado) para un funcionario con los
-     * bienes indicados, una por hoja, cada una con el siguiente número libre de
-     * su secuencia. No cambia el estado de los bienes: eso lo decide quien llama.
+     * bienes indicados, una por hoja. La primera lleva $firstCode (escrito a mano
+     * por el encargado) y las siguientes los números consecutivos. No cambia el
+     * estado de los bienes: eso lo decide quien llama.
      *
      * @return string[] Números de las tarjetas emitidas
+     *
+     * @throws ValidationException si alguno de los números ya existe en la secuencia
      */
-    public function issueCards(CivilServant $servant, string $type, array $assetIds, array $observations = []): array
+    public function issueCards(CivilServant $servant, string $type, array $assetIds, array $observations, string $firstCode, string $errorKey = 'assignment_code'): array
     {
         $codes = [];
+        $code = trim($firstCode);
 
         foreach ($this->paginateAssets($assetIds, $observations) as $pageAssetIds) {
             if (!$pageAssetIds) {
                 continue;
             }
 
+            if ($codes) {
+                $code = $this->incrementCode($code);
+            }
+
+            if ($this->codeTaken($type, $code)) {
+                $label = $type === 'mal_estado' ? 'de mal estado' : 'de asignación o descargo';
+
+                throw ValidationException::withMessages([
+                    $errorKey => "La tarjeta {$label} No. {$code} ya existe. Escriba un número inicial con correlativos libres.",
+                ]);
+            }
+
             $card = ResponsabilityCard::create([
                 'civil_servant_id' => $servant->id,
                 'assign_name' => $servant->name,
                 'role' => $servant->position?->name ?? 'Sin Puesto',
-                'assignment_code' => $this->nextCode($type),
+                'assignment_code' => $code,
                 'type' => $type,
                 'assign_date' => now(),
                 'update_date' => now(),

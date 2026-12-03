@@ -36,6 +36,7 @@ class FixedAssetsManager
     /** Lo que solo el encargado (y el administrador) puede hacer. */
     public const MANAGER_PERMISSIONS = [
         'sgp.bad_condition.view',
+        'sgp.discharges.issue',
         'sgp.assets.write_off',
         'sgp.assets.delete',
         'sgp.responsability_cards.delete',

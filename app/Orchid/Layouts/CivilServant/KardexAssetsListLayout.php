@@ -43,7 +43,9 @@ class KardexAssetsListLayout extends Table
             TD::make('Acciones')
                 ->align(TD::ALIGN_CENTER)
                 ->width('320px')
-                ->render(fn (Asset $asset) => Group::make([
+                ->render(fn (Asset $asset) => $asset->pendingDischarge
+                    ? '<span class="badge bg-warning text-dark">Descargo pendiente · ' . e($asset->pendingDischarge->typeLabel()) . '</span>'
+                    : Group::make([
                     ModalToggle::make('Descargar')
                         ->icon('bs.arrow-down-circle')
                         ->modal('dischargeModal')
@@ -60,8 +62,7 @@ class KardexAssetsListLayout extends Table
                         ->asyncParameters([
                             'asset' => $asset->id,
                         ])
-                        ->type(Color::WARNING)
-                        ->canSee((bool) auth()->user()?->hasAccess('sgp.bad_condition.view')),
+                        ->type(Color::WARNING),
                 ])),
         ];
     }

@@ -112,6 +112,12 @@ class AssetEditScreen extends Screen
             return;
         }
 
+        if ($asset->pendingDischarge()->exists()) {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => 'El bien tiene un descargo pendiente. Genere su tarjeta o cancele el pendiente en "Descargos pendientes" antes de cambiar su estado.',
+            ]);
+        }
+
         if (in_array($newState, ['ASIGNADO', 'EN MAL ESTADO'], true)) {
             throw \Illuminate\Validation\ValidationException::withMessages([
                 'asset.state' => "El estado {$newState} solo se asigna mediante una tarjeta de responsabilidad o de mal estado.",

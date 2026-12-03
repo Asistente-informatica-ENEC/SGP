@@ -203,3 +203,10 @@ Route::screen('bad_condition_cards/create', \App\Orchid\Screens\BadConditionCard
     ->breadcrumbs(fn (Trail $trail) => $trail
         ->parent('platform.bad_condition_card.list')
         ->push('Crear', route('platform.bad_condition_card.create')));
+
+// Descargos preparados que esperan que el encargado genere sus tarjetas
+Route::screen('pending_discharges', \App\Orchid\Screens\PendingDischarge\PendingDischargeListScreen::class)
+    ->name('platform.pending_discharge.list')
+    ->breadcrumbs(fn (Trail $trail) => $trail
+        ->parent('platform.index')
+        ->push('Descargos pendientes', route('platform.pending_discharge.list')));

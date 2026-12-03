@@ -35,6 +35,12 @@ class Asset extends Model
         return $this->hasOne(Assignment::class)->latestOfMany();
     }
 
+    /** Descargo preparado que espera su tarjeta (el bien queda bloqueado mientras tanto). */
+    public function pendingDischarge()
+    {
+        return $this->hasOne(PendingDischarge::class);
+    }
+
     public function removal()
     {
         return $this->hasOne(AssetRemoval::class);

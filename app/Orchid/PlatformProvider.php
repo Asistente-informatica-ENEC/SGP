@@ -47,6 +47,12 @@ class PlatformProvider extends OrchidServiceProvider
                 ->route('platform.report.list')
                 ->permission('sgp.reports.view'),
 
+            Menu::make('Descargos pendientes')
+                ->icon('bs.hourglass-split')
+                ->route('platform.pending_discharge.list')
+                ->permission('sgp.discharges.issue')
+                ->badge(fn () => \App\Models\PendingDischarge::count() ?: null, \Orchid\Support\Color::WARNING),
+
             Menu::make('Bienes en Mal Estado')
                 ->icon('bs.trash')
                 ->route('platform.bad_condition_card.list')
@@ -87,6 +93,7 @@ class PlatformProvider extends OrchidServiceProvider
                 ->addPermission('sgp.profile.view', 'Mi Perfil'),
 
             ItemPermission::group('SGP · Acciones del encargado')
+                ->addPermission('sgp.discharges.issue', 'Generar tarjetas de descargos pendientes')
                 ->addPermission('sgp.assets.write_off', 'Marcar bienes DE BAJA o SUSTRAÍDO')
                 ->addPermission('sgp.assets.delete', 'Eliminar bienes')
                 ->addPermission('sgp.responsability_cards.delete', 'Eliminar tarjetas de asignación y descargo'),

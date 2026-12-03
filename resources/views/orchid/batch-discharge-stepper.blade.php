@@ -6,7 +6,7 @@
         <div class="invalid-feedback">La observación es obligatoria.</div>
     </div>
     <div class="d-flex justify-content-end mt-3">
-        <button type="button" class="btn btn-primary" id="stepper-submit-normal">Confirmar Descarga</button>
+        <button type="button" class="btn btn-primary" id="stepper-submit-normal">Preparar descargo</button>
     </div>
 </div>
 
@@ -18,6 +18,6 @@
         <div class="invalid-feedback">La observación es obligatoria.</div>
     </div>
     <div class="d-flex justify-content-end mt-3">
-        <button type="button" class="btn btn-warning" id="stepper-submit-bad-condition">Confirmar Descarga</button>
+        <button type="button" class="btn btn-warning" id="stepper-submit-bad-condition">Preparar descargo</button>
     </div>
 </div>

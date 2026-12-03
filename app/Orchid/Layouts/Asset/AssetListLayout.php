@@ -66,7 +66,10 @@ class AssetListLayout extends Table
             TD::make('state', 'Estado')
                 ->sort()
                 ->width('150px')
-                ->filter(TD::FILTER_TEXT),
+                ->filter(TD::FILTER_TEXT)
+                ->render(fn (Asset $asset) => e($asset->state) . ($asset->pendingDischarge
+                    ? '<br><span class="badge bg-warning text-dark">Descargo pendiente</span>'
+                    : '')),
 
             TD::make('category', 'Categoría')
                 ->sort()

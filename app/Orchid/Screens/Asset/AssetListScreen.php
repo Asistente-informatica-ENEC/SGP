@@ -22,7 +22,7 @@ use Orchid\Screen\Layouts\Modal;
 
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
-use App\Services\FixedAssetsManager;
+use App\Services\PendingDischargeService;
 use App\Services\ResponsabilityCardService;
 use Illuminate\Validation\ValidationException;
 use Illuminate\Support\Facades\Log;
@@ -72,8 +72,7 @@ class AssetListScreen extends Screen
                         ->modal('batchDischargeBadConditionModal')
                         ->method('batchDischargeBadCondition')
                         ->id('batch-discharge-bad-condition-btn')
-                        ->title('Descarga por Mal Estado')
-                        ->canSee((bool) auth()->user()?->hasAccess('sgp.bad_condition.view')),
+                        ->title('Descarga por Mal Estado'),
                 ]),
 
             \Orchid\Screen\Actions\DropDown::make('Acciones')
@@ -209,12 +208,12 @@ class AssetListScreen extends Screen
 
             Layout::modal('batchDischargeNormalModal', [
                 Layout::view('orchid.batch-discharge-normal'),
-            ])->title('Descargar Bienes - Estado DISPONIBLE')
+            ])->title('Preparar descargo a DISPONIBLE')
               ->withoutApplyButton(),
 
             Layout::modal('batchDischargeBadConditionModal', [
                 Layout::view('orchid.batch-discharge-bad-condition'),
-            ])->title('Descargar Bienes en Mal Estado')
+            ])->title('Preparar descargo por mal estado')
               ->withoutApplyButton(),
 
             Layout::view('orchid.asset-batch-selector-script'),
@@ -254,7 +253,7 @@ class AssetListScreen extends Screen
         $date = request('date');
 
         return [
-            'assets' => Asset::when($search, function ($query, $search) {
+            'assets' => Asset::with('pendingDischarge')->when($search, function ($query, $search) {
                     $query->where(function($q) use ($search) {
                         $q->where('sicoin', 'like', "%$search%")
                           ->orWhere('description', 'like', "%$search%");
@@ -344,247 +343,51 @@ class AssetListScreen extends Screen
     }
 
     /**
-     * Procesa la descarga masiva de activos agrupados por funcionario
-     * (o por encargado si son activos en mal estado)
+     * Prepara descargos a DISPONIBLE. No genera tarjetas: el encargado las
+     * genera después desde "Descargos pendientes" con el número escrito a mano.
      */
-    public function batchDischargeNormal(Request $request)
+    public function batchDischargeNormal(Request $request, PendingDischargeService $discharges)
     {
-        Log::info('batchDischargeNormal called', ['user_id' => $request->user()?->id ?? null]);
+        return $this->prepareBatch($request, $discharges, 'descargo', 'normal');
+    }
 
-        Log::info('batchDischargeNormal raw input', [
-            'selected_asset_ids_normal' => $request->input('selected_asset_ids_normal'),
-            'observations_normal' => $request->input('observations_normal'),
-        ]);
+    /**
+     * Prepara descargos por mal estado. Al generar las tarjetas, los bienes pasan
+     * a una tarjeta de mal estado del encargado vigente.
+     */
+    public function batchDischargeBadCondition(Request $request, PendingDischargeService $discharges)
+    {
+        return $this->prepareBatch($request, $discharges, 'mal_estado', 'bad_condition');
+    }
+
+    private function prepareBatch(Request $request, PendingDischargeService $discharges, string $type, string $suffix)
+    {
+        $idsKey = "selected_asset_ids_{$suffix}";
+        $observationsKey = "observations_{$suffix}";
 
         $request->validate([
-            'selected_asset_ids_normal' => 'required|array|min:1',
-            'selected_asset_ids_normal.*' => 'required|integer|exists:assets,id',
-            'observations_normal' => 'required|array',
-            'observations_normal.*' => 'required|string|max:500',
+            $idsKey => 'required|array|min:1',
+            "{$idsKey}.*" => 'required|integer|exists:assets,id',
+            $observationsKey => 'required|array',
+            "{$observationsKey}.*" => 'required|string|max:500',
         ], [
-            'selected_asset_ids_normal.min' => 'Debe seleccionar al menos un bien.',
+            "{$idsKey}.min" => 'Debe seleccionar al menos un bien.',
         ]);
 
-        $assetIds = $request->input('selected_asset_ids_normal');
-        $observations = $request->input('observations_normal', []);
+        $created = $discharges->request(
+            $request->input($idsKey),
+            $type,
+            $request->input($observationsKey, []),
+            $request->user(),
+            null,
+            $idsKey,
+        );
 
-        Log::info('batchDischargeNormal validation passed', [
-            'user_id' => $request->user()?->id ?? null,
-            'asset_count' => count($assetIds),
-        ]);
+        $label = $type === 'mal_estado' ? 'por mal estado' : 'a disponible';
+        $count = $created->count();
 
-        $assets = Asset::with('latestAssignment.responsabilityCard.civilServant')
-            ->whereIn('id', $assetIds)
-            ->get();
-
-        if ($assets->isEmpty()) {
-            Alert::warning('No se encontraron bienes para procesar.');
-            return redirect()->route('platform.asset.list');
-        }
-
-        $invalidStates = $assets->where('state', '!=', 'ASIGNADO');
-        if ($invalidStates->isNotEmpty()) {
-            throw ValidationException::withMessages([
-                'selected_asset_ids_normal' => 'Solo puede descargar bienes en estado ASIGNADO con esta acción.',
-            ]);
-        }
-
-        $unknownAssets = $assets->filter(fn($asset) => !$asset->latestAssignment || !$asset->latestAssignment->responsabilityCard);
-        if ($unknownAssets->isNotEmpty()) {
-            throw ValidationException::withMessages([
-                'selected_asset_ids_normal' => 'Algunos bienes no tienen una asignación completa o responsable asociado.',
-            ]);
-        }
-
-        try {
-            $result = DB::transaction(function () use ($assets, $observations) {
-                return $this->processBatchDischargeNormal($assets, $observations);
-            });
-
-            Log::info('batchDischargeNormal completed successfully', ['user_id' => $request->user()?->id ?? null]);
-
-            $parts = [];
-            if (!empty($result['descargoCards'])) {
-                foreach ($result['descargoCards'] as $dc) {
-                    $parts[] = "Descargo(s) No. {$dc['code']} para {$dc['servant']}";
-                }
-            }
-            $message = 'Descarga a disponible procesada correctamente. ' . implode('. ', $parts) . '.';
-            Alert::success($message);
-        } catch (\Exception $e) {
-            Log::error('Error in batchDischargeNormal', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            Alert::error('Error al procesar descarga a disponible: ' . $e->getMessage());
-        }
+        Alert::success("Se prepararon {$count} descargo(s) {$label}. Los bienes siguen asignados hasta que el encargado de activos fijos genere las tarjetas en \"Descargos pendientes\".");
 
         return redirect()->route('platform.asset.list');
-    }
-
-    public function batchDischargeBadCondition(Request $request)
-    {
-        // Solo el encargado de activos fijos maneja el inventario de bienes en mal estado
-        abort_unless($request->user()?->hasAccess('sgp.bad_condition.view'), 403);
-
-        Log::info('batchDischargeBadCondition called', ['user_id' => $request->user()?->id ?? null]);
-
-        Log::info('batchDischargeBadCondition raw input', [
-            'selected_asset_ids_bad_condition' => $request->input('selected_asset_ids_bad_condition'),
-        ]);
-
-        $request->validate([
-            'selected_asset_ids_bad_condition' => 'required|array|min:1',
-            'selected_asset_ids_bad_condition.*' => 'required|integer|exists:assets,id',
-            'observations_bad_condition' => 'required|array',
-            'observations_bad_condition.*' => 'required|string|max:500',
-        ], [
-            'selected_asset_ids_bad_condition.min' => 'Debe seleccionar al menos un bien.',
-        ]);
-
-        $assetIds = $request->input('selected_asset_ids_bad_condition');
-        $observations = $request->input('observations_bad_condition', []);
-        // Los bienes en mal estado quedan a nombre del encargado vigente, no de quien opera
-        $manager = app(FixedAssetsManager::class);
-        $encargado = $manager->currentServant();
-
-        if (!$encargado) {
-            throw ValidationException::withMessages([
-                'selected_asset_ids_bad_condition' => $manager->missingMessage(),
-            ]);
-        }
-
-        $assets = Asset::with('latestAssignment.responsabilityCard.civilServant')
-            ->whereIn('id', $assetIds)
-            ->get();
-        if ($assets->isEmpty()) {
-            Alert::warning('No se encontraron bienes para procesar.');
-            return redirect()->route('platform.asset.list');
-        }
-
-        $invalidStates = $assets->where('state', '!=', 'ASIGNADO');
-        if ($invalidStates->isNotEmpty()) {
-            throw ValidationException::withMessages([
-                'selected_asset_ids_bad_condition' => 'Solo puede descargar bienes en estado ASIGNADO con esta acción.',
-            ]);
-        }
-
-        try {
-            $result = DB::transaction(function () use ($assets, $observations, $encargado) {
-                return $this->processBatchBadCondition($assets, $observations, $encargado);
-            });
-
-            Log::info('batchDischargeBadCondition completed successfully', ['user_id' => $request->user()?->id ?? null]);
-
-            $parts = [];
-            if (!empty($result['descargoCards'])) {
-                foreach ($result['descargoCards'] as $dc) {
-                    $parts[] = "Descargo(s) No. {$dc['code']} para {$dc['servant']}";
-                }
-            }
-            if (!empty($result['malEstadoCards'])) {
-                $codes = implode(', ', $result['malEstadoCodes']);
-                $parts[] = "Tarjeta(s) de Mal Estado No. {$codes} para {$result['encargado']}";
-            }
-            $message = 'Descarga por mal estado procesada correctamente. ' . implode('. ', $parts) . '.';
-            Alert::success($message);
-        } catch (\Exception $e) {
-            Log::error('Error in batchDischargeBadCondition', ['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()]);
-            Alert::error('Error al procesar descarga por mal estado: ' . $e->getMessage());
-        }
-
-        return redirect()->route('platform.asset.list');
-    }
-
-    /**
-     * Procesa descarga de activos ASIGNADO agrupados por funcionario.
-     * Cada funcionario recibe una o más constancias de descargo (una por hoja).
-     */
-    private function processBatchDischargeNormal($assignedAssets, $observations): array
-    {
-        $cards = app(ResponsabilityCardService::class);
-        $descargoCards = [];
-
-        foreach ($this->groupByCurrentServant($assignedAssets) as [$servant, $groupAssets]) {
-            $assetIds = $groupAssets->pluck('id')->all();
-            $codes = $cards->issueCards($servant, 'descargo', $assetIds, $observations);
-
-            Asset::whereIn('id', $assetIds)->update(['state' => 'DISPONIBLE']);
-
-            $descargoCards[] = [
-                'code' => implode(', ', $codes),
-                'servant' => $servant->name,
-            ];
-        }
-
-        return ['descargoCards' => $descargoCards];
-    }
-
-    /**
-     * Procesa descarga de activos en mal estado:
-     * 1. Crea constancias de descargo para cada funcionario original (una por hoja)
-     * 2. Cambia estado a EN MAL ESTADO
-     * 3. Crea tarjetas de mal estado para el encargado de activos fijos (una por hoja)
-     *
-     * @return array Información de las tarjetas generadas
-     */
-    private function processBatchBadCondition($badConditionAssets, $observations, $encargado): array
-    {
-        if (!$encargado) {
-            throw new \Exception('Encargado de activos fijos no definido.');
-        }
-
-        $cards = app(ResponsabilityCardService::class);
-        $assetIds = $badConditionAssets->pluck('id')->all();
-        $descargoCards = [];
-
-        foreach ($this->groupByCurrentServant($badConditionAssets) as [$servant, $groupAssets]) {
-            $codes = $cards->issueCards($servant, 'descargo', $groupAssets->pluck('id')->all(), $observations);
-
-            $descargoCards[] = [
-                'code' => implode(', ', $codes),
-                'servant' => $servant->name,
-            ];
-        }
-
-        Asset::whereIn('id', $assetIds)->update(['state' => 'EN MAL ESTADO']);
-
-        $encargado->loadMissing('position');
-        $malEstadoCodes = $cards->issueCards($encargado, 'mal_estado', $assetIds, $observations);
-
-        return [
-            'descargoCards' => $descargoCards,
-            'malEstadoCodes' => $malEstadoCodes,
-            'malEstadoCards' => $malEstadoCodes,
-            'encargado' => $encargado->name,
-        ];
-    }
-
-    /**
-     * Agrupa los bienes por el funcionario que los tiene asignados actualmente.
-     *
-     * @return array<int, array{0: CivilServant, 1: \Illuminate\Support\Collection}>
-     */
-    private function groupByCurrentServant($assets): array
-    {
-        $groups = [];
-
-        $grouped = $assets->groupBy(fn ($asset) => $asset->latestAssignment?->responsabilityCard?->civil_servant_id ?? 'unknown');
-
-        foreach ($grouped as $servantId => $groupAssets) {
-            $servant = $servantId === 'unknown' ? null : CivilServant::with('position')->find($servantId);
-
-            if ($servant) {
-                $groups[] = [$servant, $groupAssets];
-            }
-        }
-
-        return $groups;
-    }
-
-    /**
-     * Siguiente número de tarjeta. Asignación y descargo comparten secuencia;
-     * mal estado tiene la suya (ver ResponsabilityCardService::sequenceTypes).
-     */
-    private function generateNextAssignmentCodeForServant(int $civilServantId, ?string $type = null): string
-    {
-        return app(ResponsabilityCardService::class)->nextCode($type ?? 'asignacion');
     }
 }

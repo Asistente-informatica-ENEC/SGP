@@ -114,7 +114,13 @@ class ResponsabilityCardEditScreen extends Screen
     {
         abort_unless(auth()->user()?->hasAccess('sgp.responsability_cards.delete'), 403);
 
-        $cards->delete($responsabilityCard);
+        try {
+            $cards->delete($responsabilityCard);
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            Alert::error($e->validator->errors()->first());
+
+            return redirect()->route('platform.responsability_card.edit', $responsabilityCard);
+        }
 
         Alert::info('Tarjeta eliminada. Los bienes que tenía vigentes volvieron a su estado anterior.');
 

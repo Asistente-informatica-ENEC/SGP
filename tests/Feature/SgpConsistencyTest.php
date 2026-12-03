@@ -4,10 +4,12 @@ use App\Imports\AssetImport;
 use App\Models\Asset;
 use App\Models\Assignment;
 use App\Models\CivilServant;
+use App\Models\PendingDischarge;
 use App\Models\ResponsabilityCard;
 use App\Models\User;
 use App\Orchid\Screens\Report\ReportBuilderScreen;
 use App\Services\FixedAssetsManager;
+use App\Services\PendingDischargeService;
 use App\Services\ResponsabilityCardService;
 use Database\Seeders\RolesSeeder;
 use Orchid\Platform\Models\Role;
@@ -94,6 +96,16 @@ function sgpManager(string $name = 'Encargada Vigente'): User
     return $user->refresh();
 }
 
+/** Genera desde la bandeja las tarjetas de todos (o algunos) descargos pendientes. */
+function sgpIssue($test, User $user, ?string $firstDischarge, ?string $firstBadCondition = null, ?array $pendingIds = null)
+{
+    return $test->actingAs($user)->post('/admin/pending_discharges/issue', [
+        'pending_ids' => $pendingIds ?? PendingDischarge::pluck('id')->all(),
+        'first_discharge_code' => $firstDischarge,
+        'first_bad_condition_code' => $firstBadCondition,
+    ]);
+}
+
 function callPrivate(object $object, string $method, array $args = []): mixed
 {
     $reflection = new ReflectionMethod($object, $method);
@@ -119,7 +131,7 @@ it('permite entrar a los módulos con el permiso correspondiente', function () {
     $this->actingAs($user)->get('/admin/bad_condition_cards')->assertForbidden();
 });
 
-it('no deja registrar mal estado sin el permiso de bienes en mal estado', function () {
+it('preparar un descargo no genera tarjetas ni cambia el estado, y no se prepara dos veces', function () {
     $servant = sgpServant();
     $asset = sgpAsset('A-1');
     sgpCard($servant, 'asignacion', '1', [$asset]);
@@ -131,16 +143,26 @@ it('no deja registrar mal estado sin el permiso de bienes en mal estado', functi
             'selected_asset_ids_bad_condition' => [$asset->id],
             'observations_bad_condition' => [$asset->id => 'Dañado'],
         ])
-        ->assertForbidden();
+        ->assertRedirect();
 
     $this->actingAs($user)
-        ->post("/admin/civil_servants/{$servant->id}/kardex/dischargeAssetBadCondition", [
+        ->post("/admin/civil_servants/{$servant->id}/kardex/dischargeAsset", [
             'discharge_asset_id' => $asset->id,
-            'observation' => 'Dañado',
+            'observation' => 'Devolución',
         ])
-        ->assertForbidden();
+        ->assertSessionHasErrors('observation');
 
-    expect($asset->fresh()->state)->toBe('ASIGNADO');
+    $pending = PendingDischarge::sole();
+
+    expect($asset->fresh()->state)->toBe('ASIGNADO')
+        ->and(ResponsabilityCard::count())->toBe(1)
+        ->and($pending->type)->toBe('mal_estado')
+        ->and($pending->civil_servant_id)->toBe($servant->id)
+        ->and($pending->requested_by)->toBe($user->id);
+
+    // Sin el permiso del encargado no se ve la bandeja ni se generan tarjetas
+    $this->actingAs($user)->get('/admin/pending_discharges')->assertForbidden();
+    sgpIssue($this, $user, '2', '1')->assertForbidden();
 });
 
 it('no deja descargar desde el panel una tarjeta de mal estado sin permiso', function () {
@@ -305,7 +327,7 @@ it('solo permite descargar desde el kardex bienes asignados a ese funcionario', 
         ]);
 
     expect($asset->fresh()->state)->toBe('ASIGNADO')
-        ->and(ResponsabilityCard::where('type', 'descargo')->exists())->toBeFalse();
+        ->and(PendingDischarge::exists())->toBeFalse();
 });
 
 // ── 3. Importación de bienes ─────────────────────────────────────────────────
@@ -428,32 +450,101 @@ it('el reporte de movimientos distingue los de mal estado', function () {
     expect($extractors['mov.type']($movement))->toBe('Mal Estado');
 });
 
-it('el kardex descarga y manda a mal estado con sus propias secuencias', function () {
+it('el kardex prepara y la bandeja genera las tarjetas con el número escrito a mano', function () {
     $ana = sgpServant('Ana');
     $toDischarge = sgpAsset('A-1');
     $toBadCondition = sgpAsset('A-2');
     sgpCard($ana, 'asignacion', '7', [$toDischarge, $toBadCondition]);
 
-    $user = sgpUser(['sgp.civil_servants.view', 'sgp.bad_condition.view']);
-    $encargado = sgpManager()->civilServant;
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $manager = sgpManager();
+    $encargado = $manager->civilServant;
 
-    $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAsset", [
+    $this->actingAs($assistant)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAsset", [
         'discharge_asset_id' => $toDischarge->id,
         'observation' => 'Devolución',
     ])->assertRedirect();
 
-    $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
+    $this->actingAs($assistant)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
         'discharge_asset_id' => $toBadCondition->id,
         'observation' => 'Dañado',
     ])->assertRedirect();
 
-    $badCard = ResponsabilityCard::where('type', 'mal_estado')->first();
+    $this->actingAs($manager)->get('/admin/pending_discharges')->assertOk()->assertSee('Sugerido: 8')->assertSee('Sugerido: 1');
+
+    sgpIssue($this, $manager, '8', '1')->assertSessionHasNoErrors();
+
+    $discharge = ResponsabilityCard::where('type', 'descargo')->sole();
+    $badCard = ResponsabilityCard::where('type', 'mal_estado')->sole();
 
     expect($toDischarge->fresh()->state)->toBe('DISPONIBLE')
         ->and($toBadCondition->fresh()->state)->toBe('EN MAL ESTADO')
-        ->and(ResponsabilityCard::where('type', 'descargo')->orderBy('id')->pluck('assignment_code')->all())->toBe(['8', '9'])
+        ->and($discharge->assignment_code)->toBe('8')
+        ->and($discharge->assignments()->pluck('observation', 'asset_id')->all())->toBe([$toDischarge->id => 'Devolución', $toBadCondition->id => 'Dañado'])
         ->and($badCard->assignment_code)->toBe('1')
-        ->and($badCard->civil_servant_id)->toBe($encargado->id);
+        ->and($badCard->civil_servant_id)->toBe($encargado->id)
+        ->and($badCard->assignments()->pluck('asset_id')->all())->toBe([$toBadCondition->id])
+        ->and(PendingDischarge::count())->toBe(0);
+});
+
+it('los números siguen consecutivos entre funcionarios y se validan antes de generar', function () {
+    $manager = sgpManager();
+    $ana = sgpServant('Ana');
+    $beto = sgpServant('Beto');
+    $a1 = sgpAsset('A-1');
+    $b1 = sgpAsset('B-1');
+    sgpCard($beto, 'asignacion', '11', [$b1]);
+    sgpCard($ana, 'asignacion', '3', [$a1]);
+
+    app(PendingDischargeService::class)->request([$a1->id, $b1->id], 'descargo', 'Devolución', $manager);
+
+    // Falta el número
+    sgpIssue($this, $manager, '')->assertSessionHasErrors('first_discharge_code');
+    // El segundo número (11) ya existe: no se genera nada
+    sgpIssue($this, $manager, '10')->assertSessionHasErrors('first_discharge_code');
+
+    expect(ResponsabilityCard::where('type', 'descargo')->count())->toBe(0)
+        ->and(PendingDischarge::count())->toBe(2)
+        ->and($a1->fresh()->state)->toBe('ASIGNADO');
+
+    sgpIssue($this, $manager, '20')->assertSessionHasNoErrors();
+
+    $codes = ResponsabilityCard::where('type', 'descargo')->with('civilServant')->get()
+        ->mapWithKeys(fn ($card) => [$card->civilServant->name => $card->assignment_code])->all();
+
+    expect($codes)->toBe(['Ana' => '20', 'Beto' => '21']);
+});
+
+it('un bien con descargo pendiente queda bloqueado hasta generar o cancelar', function () {
+    $manager = sgpManager();
+    $ana = sgpServant('Ana');
+    $asset = sgpAsset('A-1');
+    $other = sgpAsset('A-2');
+    $card = sgpCard($ana, 'asignacion', '1', [$asset, $other]);
+    $cards = app(ResponsabilityCardService::class);
+
+    app(PendingDischargeService::class)->request([$asset->id], 'descargo', 'Devolución', $manager);
+
+    expect(fn () => $cards->delete($card))->toThrow(ValidationException::class)
+        ->and(fn () => $cards->save($card, ['civil_servant_id' => $ana->id, 'assignment_code' => '1', 'assign_date' => now()], [$other->id], [], 'asignacion'))
+        ->toThrow(ValidationException::class);
+
+    $this->actingAs($manager)->post("/admin/assets/{$asset->id}/edit/save", ['asset' => [
+        'sicoin' => 'A-1', 'description' => 'Bien A-1', 'value' => 100,
+        'state' => 'DE BAJA', 'category' => $asset->category, 'date' => now()->format('Y-m-d'),
+    ]])->assertSessionHasErrors('asset.state');
+
+    expect(ResponsabilityCard::find($card->id))->not->toBeNull()
+        ->and($asset->fresh()->state)->toBe('ASIGNADO');
+
+    // Al cancelar, el bien vuelve a poder moverse
+    $this->actingAs($manager)->post('/admin/pending_discharges/cancel', ['pending_ids' => PendingDischarge::pluck('id')->all()])
+        ->assertRedirect();
+
+    $cards->delete($card);
+
+    expect(PendingDischarge::count())->toBe(0)
+        ->and($asset->fresh()->state)->toBe('DISPONIBLE');
 });
 
 // ── Reparto en hojas ─────────────────────────────────────────────────────────
@@ -520,11 +611,15 @@ it('reparte en hojas los descargos en lote y cada constancia ocupa una página',
     sgpCard($ana, 'asignacion', '40', $assets);
 
     $ids = array_map(fn ($a) => $a->id, $assets);
-    $this->actingAs(sgpUser(['sgp.assets.view']))
+    $this->actingAs(sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT))
         ->post('/admin/assets/batchDischargeNormal', [
             'selected_asset_ids_normal' => $ids,
             'observations_normal' => array_fill_keys($ids, 'Devolución'),
         ])->assertRedirect();
+
+    expect(ResponsabilityCard::where('type', 'descargo')->exists())->toBeFalse();
+
+    sgpIssue($this, sgpManager(), '41')->assertSessionHasNoErrors();
 
     $discharges = ResponsabilityCard::where('type', 'descargo')->orderBy('id')->get();
 
@@ -546,15 +641,16 @@ it('reparte en hojas el mal estado en lote para el funcionario y el encargado', 
     }
     sgpCard($ana, 'asignacion', '40', $assets);
 
-    $user = sgpUser(['sgp.assets.view', 'sgp.bad_condition.view']);
-    sgpManager();
+    $manager = sgpManager();
 
     $ids = array_map(fn ($a) => $a->id, $assets);
-    $this->actingAs($user)
+    $this->actingAs($manager)
         ->post('/admin/assets/batchDischargeBadCondition', [
             'selected_asset_ids_bad_condition' => $ids,
             'observations_bad_condition' => array_fill_keys($ids, 'Dañado'),
         ])->assertRedirect();
+
+    sgpIssue($this, $manager, '41', '1')->assertSessionHasNoErrors();
 
     $discharges = ResponsabilityCard::where('type', 'descargo')->orderBy('id')->get();
     $badCards = ResponsabilityCard::where('type', 'mal_estado')->orderBy('id')->get();
@@ -623,7 +719,7 @@ it('crea los tres roles con el reparto de permisos acordado', function () {
         ->and($permissions(FixedAssetsManager::ROLE_ADMIN))->toContain('platform.systems.users', 'sgp.bad_condition.view');
 });
 
-it('el asistente trabaja en el día a día pero no entra a mal estado ni hace acciones irreversibles', function () {
+it('el asistente prepara descargos pero no genera tarjetas, no entra a mal estado ni hace acciones irreversibles', function () {
     $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
     sgpManager();
     $ana = sgpServant('Ana');
@@ -638,15 +734,14 @@ it('el asistente trabaja en el día a día pero no entra a mal estado ni hace ac
     $this->actingAs($assistant)->get('/admin/bad_condition_cards')->assertForbidden();
     $this->actingAs($assistant)->get('/admin/users')->assertForbidden();
 
-    $this->actingAs($assistant)->post('/admin/assets/batchDischargeBadCondition', [
-        'selected_asset_ids_bad_condition' => [$assigned->id],
-        'observations_bad_condition' => [$assigned->id => 'Dañado'],
-    ])->assertForbidden();
-
     $this->actingAs($assistant)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
         'discharge_asset_id' => $assigned->id,
         'observation' => 'Dañado',
-    ])->assertForbidden();
+    ])->assertSessionHasNoErrors();
+
+    $this->actingAs($assistant)->get('/admin/pending_discharges')->assertForbidden();
+    sgpIssue($this, $assistant, '2', '1')->assertForbidden();
+    $this->actingAs($assistant)->post('/admin/pending_discharges/cancel', ['pending_ids' => PendingDischarge::pluck('id')->all()])->assertForbidden();
 
     $this->actingAs($assistant)->post('/admin/responsability_cards/remove', ['id' => $card->id])->assertForbidden();
     $this->actingAs($assistant)->post("/admin/responsability_cards/{$card->id}/edit/remove")->assertForbidden();
@@ -665,6 +760,7 @@ it('el asistente trabaja en el día a día pero no entra a mal estado ni hace ac
 
     expect(ResponsabilityCard::find($card->id))->not->toBeNull()
         ->and($assigned->fresh()->state)->toBe('ASIGNADO')
+        ->and(PendingDischarge::where('asset_id', $assigned->id)->exists())->toBeTrue()
         ->and($loose->fresh()->state)->toBe('DISPONIBLE')
         ->and($loose->fresh()->description)->toBe('Descripción corregida');
 });
@@ -718,6 +814,8 @@ it('los bienes en mal estado van al encargado vigente aunque opere otro usuario'
         'observations_bad_condition' => [$asset->id => 'Dañado'],
     ])->assertRedirect();
 
+    sgpIssue($this, $admin, '2', '1')->assertSessionHasNoErrors();
+
     $badCard = ResponsabilityCard::where('type', 'mal_estado')->first();
 
     expect($badCard->civil_servant_id)->toBe($manager->civil_servant_id)
@@ -733,10 +831,14 @@ it('sin encargado vigente el registro de mal estado avisa y no cambia nada', fun
     $this->actingAs($user)->post("/admin/civil_servants/{$ana->id}/kardex/dischargeAssetBadCondition", [
         'discharge_asset_id' => $asset->id,
         'observation' => 'Dañado',
-    ])->assertSessionHasErrors(['observation' => app(FixedAssetsManager::class)->missingMessage()]);
+    ])->assertSessionHasNoErrors();
+
+    sgpIssue($this, $user, '2', '1')
+        ->assertSessionHasErrors(['first_bad_condition_code' => app(FixedAssetsManager::class)->missingMessage()]);
 
     expect($asset->fresh()->state)->toBe('ASIGNADO')
-        ->and(ResponsabilityCard::count())->toBe(1);
+        ->and(ResponsabilityCard::count())->toBe(1)
+        ->and(PendingDischarge::count())->toBe(1);
 });
 
 it('solo hay un encargado vigente y debe tener el rol y un funcionario', function () {
