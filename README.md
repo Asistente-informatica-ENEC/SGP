@@ -9,8 +9,6 @@
 
 El Sistema de Control Patrimonial (SGP) es una aplicación web desarrollada con Laravel y Orchid para la Unidad de Activos Fijos de la Escuela Nacional de Enfermería de Cobán. Permite llevar el inventario de bienes de la institución, saber en todo momento a quién está asignado cada bien y emitir las tarjetas de responsabilidad que respaldan cada movimiento.
 
-Reemplaza el control en hojas de Excel: el estado de cada bien (disponible, asignado, en mal estado, de baja o sustraído) lo define la última tarjeta que lo menciona, y las tarjetas se generan en PDF con el formato autorizado por la Contraloría General de Cuentas, con su numeración consecutiva y el saldo de cada funcionario.
-
 ## Funcionalidades
 
 - **Inventario de bienes:** registro por número SICOIN, descripción, valor, categoría, libro y folio, con carga masiva desde Excel e historial de cada bien.
