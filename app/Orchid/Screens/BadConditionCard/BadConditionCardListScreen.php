@@ -10,7 +10,6 @@ use Orchid\Screen\Actions\Link;
 use Orchid\Screen\Screen;
 use Illuminate\Http\Request;
 use Orchid\Support\Facades\Alert;
-use App\Exports\ResponsabilityCardExport;
 use App\Services\ResponsabilityCardService;
 use Orchid\Screen\Fields\Input;
 use Orchid\Screen\Fields\TextArea;
@@ -143,15 +142,6 @@ class BadConditionCardListScreen extends Screen
 
             Layout::modal('modalBadConditionCard', [
                 Layout::rows([
-                    \Orchid\Screen\Actions\Button::make('Exportar Tarjeta (Excel)')
-                        ->icon('bs.file-earmark-excel')
-                        ->method('exportExcel')
-                        ->parameters([
-                            'card' => request('card'),
-                        ])
-                        ->rawClick()
-                        ->canSee(request()->has('card')),
-
                     \Orchid\Screen\Actions\Button::make('Exportar PDF')
                         ->icon('bs.file-earmark-pdf')
                         ->method('exportPdf')
@@ -208,16 +198,6 @@ class BadConditionCardListScreen extends Screen
         return [
             'cardAssignments' => $card->assignments()->with('asset')->get(),
         ];
-    }
-
-    /**
-     * @param ResponsabilityCard $card
-     *
-     * @return \Symfony\Component\HttpFoundation\StreamedResponse
-     */
-    public function exportExcel(ResponsabilityCard $card)
-    {
-        return (new ResponsabilityCardExport($card))->download();
     }
 
     public function permission(): ?iterable

@@ -1246,3 +1246,20 @@ it('la contraseña que pone el administrador obliga a cambiarla al entrar', func
     $this->actingAs($admin)->post("/admin/users/{$ana->id}/edit/save", $userData($ana->load('roles'), ['password' => 'Temporal999']));
     $this->actingAs($ana->refresh())->post('/admin/logout')->assertRedirect();
 });
+
+it('las tarjetas solo se descargan en PDF, ya no en Excel', function () {
+    $manager = sgpManager();
+    $card = sgpCard(sgpServant('Ana'), 'asignacion', '1', [sgpAsset('A-1')]);
+    sgpCard(sgpServant('Beto'), 'mal_estado', '1', [sgpAsset('A-2', 'EN MAL ESTADO')]);
+
+    foreach (['/admin/main', '/admin/responsability_cards', "/admin/responsability_cards?card={$card->id}", '/admin/bad_condition_cards'] as $url) {
+        $html = $this->actingAs($manager)->get($url)->assertOk()->getContent();
+
+        expect($html)->not->toContain('file-earmark-excel')
+            ->and($html)->not->toContain('exportExcel');
+    }
+
+    $this->actingAs($manager)->post('/admin/responsability_cards/exportPdf?card=' . $card->id)
+        ->assertOk()
+        ->assertHeader('content-type', 'application/pdf');
+});

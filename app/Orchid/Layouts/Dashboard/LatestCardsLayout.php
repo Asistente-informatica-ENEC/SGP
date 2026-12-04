@@ -58,12 +58,6 @@ class LatestCardsLayout extends Table
                                 ->parameters(['card' => $card->id])
                                 ->rawClick()
                                 ->set('formtarget', '_blank'),
-
-                            Button::make('Exportar Excel')
-                                ->icon('bs.file-earmark-excel')
-                                ->method('exportExcel')
-                                ->parameters(['card' => $card->id])
-                                ->rawClick(),
                         ]);
                 }),
         ];

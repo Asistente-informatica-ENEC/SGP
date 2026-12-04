@@ -155,13 +155,6 @@ class PlatformScreen extends Screen
         return $cards->pdf($card)->download('tarjeta_responsabilidad_' . $card->assignment_code . '.pdf');
     }
 
-    public function exportExcel(Request $request)
-    {
-        $card = $this->findAuthorizedCard($request);
-
-        return \Maatwebsite\Excel\Facades\Excel::download(new \App\Exports\ResponsabilityCardExport($card), 'tarjeta_responsabilidad_' . $card->assignment_code . '.xlsx');
-    }
-
     /**
      * Permiso necesario para descargar una tarjeta según su tipo.
      */
