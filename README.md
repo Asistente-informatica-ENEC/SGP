@@ -52,10 +52,6 @@ Para ejecutar las pruebas:
 php artisan test
 ```
 
-## Documentación
-
-El diseño final del sistema y el manual de usuario están en la carpeta [`docs/`](docs/), en PDF y en Word.
-
 ---
 
 <p align="center">Escuela Nacional de Enfermería de Cobán e INDAPSV</p>
