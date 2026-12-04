@@ -39,7 +39,7 @@ composer install
 php artisan key:generate
 php artisan migrate
 php artisan orchid:admin admin admin@admin.com <contraseña>
-php artisan db:seed --class=RolesSeeder
+php artisan db:seed
 npm install && npm run build
 php artisan storage:link
 ```

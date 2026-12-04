@@ -2,26 +2,17 @@
 
 namespace Database\Seeders;
 
-use App\Models\User;
-use Illuminate\Database\Console\Seeds\WithoutModelEvents;
 use Illuminate\Database\Seeder;
 
 class DatabaseSeeder extends Seeder
 {
-    use WithoutModelEvents;
-
     /**
-     * Seed the application's database.
+     * Deja listos los roles del sistema: Administrador, Encargado de Activos
+     * Fijos y Asistente de Activos Fijos, con sus permisos. No crea usuarios:
+     * las cuentas las crea el administrador desde Usuarios.
      */
     public function run(): void
     {
         $this->call(RolesSeeder::class);
-
-        // User::factory(10)->create();
-
-        User::factory()->create([
-            'name' => 'Test User',
-            'email' => 'test@example.com',
-        ]);
     }
 }

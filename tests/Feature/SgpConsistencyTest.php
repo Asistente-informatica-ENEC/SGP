@@ -719,6 +719,17 @@ it('crea los tres roles con el reparto de permisos acordado', function () {
         ->and($permissions(FixedAssetsManager::ROLE_ADMIN))->toContain('platform.systems.users', 'sgp.bad_condition.view');
 });
 
+it('db:seed deja listos los roles de encargado y asistente sin crear usuarios', function () {
+    $users = User::count();
+
+    test()->artisan('db:seed')->assertSuccessful();
+
+    expect(Role::whereIn('slug', [FixedAssetsManager::ROLE_MANAGER, FixedAssetsManager::ROLE_ASSISTANT])->pluck('name')->sort()->values()->all())
+        ->toBe(['Asistente de Activos Fijos', 'Encargado de Activos Fijos'])
+        ->and(User::count())->toBe($users)
+        ->and(User::where('email', 'test@example.com')->exists())->toBeFalse();
+});
+
 it('el asistente prepara descargos pero no genera tarjetas, no entra a mal estado ni hace acciones irreversibles', function () {
     $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
     sgpManager();
