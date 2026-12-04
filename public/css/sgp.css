@@ -1,0 +1,9 @@
+/* Ajustes propios del panel SGP sobre los estilos de Orchid. */
+
+/* Permisos de usuarios y roles: las descripciones largas se ajustan a su
+   columna en lugar de encimarse con la siguiente, y todas las de una fila
+   empiezan a la misma altura. */
+input[name^="permissions["] + .form-check-label {
+    white-space: normal;
+    vertical-align: top;
+}

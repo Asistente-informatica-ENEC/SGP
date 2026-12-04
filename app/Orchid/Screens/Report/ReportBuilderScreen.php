@@ -19,6 +19,12 @@ use App\Models\CivilServant;
 
 class ReportBuilderScreen extends Screen
 {
+    /**
+     * Valor del filtro de estado que deja fuera los bienes de baja y sustraídos.
+     * Es el predeterminado y solo aplica cuando el origen es Bienes.
+     */
+    public const CURRENT_INVENTORY = '_vigente';
+
     public function permission(): ?iterable
     {
         return ['sgp.reports.view'];
@@ -72,7 +78,9 @@ class ReportBuilderScreen extends Screen
                 Group::make([
                     Select::make('state_filter')
                         ->options($states)
-                        ->title('Filtrar por Estado'),
+                        ->value(self::CURRENT_INVENTORY)
+                        ->title('Filtrar por Estado')
+                        ->help('"Inventario vigente" deja fuera los bienes de baja y sustraídos (origen Bienes).'),
                     Select::make('category_filter')
                         ->options($categories)
                         ->title('Filtrar por Categoría'),
@@ -124,7 +132,7 @@ class ReportBuilderScreen extends Screen
     {
         $source = $request->input('data_source') ?? 'assets';
         $selectedColumns = $request->input('columns') ?? [];
-        $filters = $this->extractFilters($request);
+        $filters = $this->extractFilters($request, $source);
         $groupBy = $request->input('group_by') ?? '';
         if ($groupBy === '_all') { $groupBy = ''; }
 
@@ -161,7 +169,7 @@ class ReportBuilderScreen extends Screen
     {
         $source = $request->input('data_source') ?? 'assets';
         $selectedColumns = $request->input('columns') ?? [];
-        $filters = $this->extractFilters($request);
+        $filters = $this->extractFilters($request, $source);
         $groupBy = $request->input('group_by') ?? '';
         if ($groupBy === '_all') { $groupBy = ''; }
 
@@ -191,7 +199,10 @@ class ReportBuilderScreen extends Screen
 
     private function getStates(): array
     {
-        return ['_all' => 'Todos'] + [
+        return [
+            self::CURRENT_INVENTORY => 'Inventario vigente',
+            '_all' => 'Todos los estados',
+        ] + [
             'DISPONIBLE' => 'Disponible',
             'ASIGNADO' => 'Asignado',
             'EN MAL ESTADO' => 'En Mal Estado',
@@ -349,14 +360,20 @@ class ReportBuilderScreen extends Screen
         ];
     }
 
-    private function extractFilters(Request $request): array
+    private function extractFilters(Request $request, string $source = 'assets'): array
     {
         $state = $request->input('state_filter') ?? '';
         $category = $request->input('category_filter') ?? '';
         $csId = $request->input('civil_servant_filter') ?? '';
 
         return [
-            'state' => $state === '_all' ? '' : $state,
+            // Sin estado indicado se reporta el inventario vigente; en los demás
+            // orígenes se conserva el historial completo
+            'state' => match (true) {
+                $state === '_all' => '',
+                $state === '' || $state === self::CURRENT_INVENTORY => $source === 'assets' ? self::CURRENT_INVENTORY : '',
+                default => $state,
+            },
             'category' => $category === '_all' ? '' : $category,
             'date_from' => $request->input('date_from') ?? '',
             'date_to' => $request->input('date_to') ?? '',
@@ -367,7 +384,9 @@ class ReportBuilderScreen extends Screen
     private function buildFilterLabels(array $filters): array
     {
         $labels = [];
-        if (!empty($filters['state'])) {
+        if (($filters['state'] ?? '') === self::CURRENT_INVENTORY) {
+            $labels['Estado'] = 'Inventario vigente (sin bienes de baja ni sustraídos)';
+        } elseif (!empty($filters['state'])) {
             $labels['Estado'] = $filters['state'];
         }
         if (!empty($filters['category'])) {
@@ -388,6 +407,12 @@ class ReportBuilderScreen extends Screen
 
     private function querySource(string $source, array $filters): \Illuminate\Support\Collection
     {
+        // En tarjetas, funcionarios y movimientos se conserva el historial
+        // completo, incluidos los bienes que ya salieron del inventario
+        if ($source !== 'assets' && ($filters['state'] ?? '') === self::CURRENT_INVENTORY) {
+            $filters['state'] = '';
+        }
+
         return match ($source) {
             'assets' => $this->queryAssets($filters),
             'cards' => $this->queryCards($filters),
@@ -401,7 +426,9 @@ class ReportBuilderScreen extends Screen
     {
         $query = Asset::with('latestAssignment.responsabilityCard.civilServant');
 
-        if (!empty($filters['state'])) {
+        if ($filters['state'] === self::CURRENT_INVENTORY) {
+            $query->whereIn('state', Asset::ACTIVE_STATES);
+        } elseif (!empty($filters['state'])) {
             $query->where('state', $filters['state']);
         }
         if (!empty($filters['category'])) {
@@ -545,7 +572,13 @@ class ReportBuilderScreen extends Screen
         $grouped = $rows->groupBy(fn($row) => $this->getGroupValue($row, $groupBy))->sortKeys();
 
         foreach ($grouped as $groupLabel => $groupRows) {
-            $displayRows[] = ['isGroupHeader' => true, 'label' => $groupBy === 'state' ? 'Estado: ' : ($groupBy === 'category' ? 'Categoría: ' : ($groupBy === 'civil_servant' ? 'Funcionario: ' : 'Tarjeta: ')) . $groupLabel];
+            $prefix = match ($groupBy) {
+                'state' => 'Estado: ',
+                'category' => 'Categoría: ',
+                'civil_servant' => 'Funcionario: ',
+                default => 'Tarjeta: ',
+            };
+            $displayRows[] = ['isGroupHeader' => true, 'label' => $prefix . $groupLabel];
 
             foreach ($groupRows as $row) {
                 $values = [];

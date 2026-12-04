@@ -1091,3 +1091,53 @@ it('separa el inventario vigente de los bienes de baja y sustraídos', function 
         ->assertSee('Dictamen 7-2026')
         ->assertSee('Registro manual');
 });
+
+it('el reporte de bienes muestra por defecto solo el inventario vigente', function () {
+    $user = sgpUser(['sgp.reports.view']);
+    $active = sgpAsset('ACT-1', 'DISPONIBLE');
+    $bad = sgpAsset('MAL-1', 'EN MAL ESTADO');
+    $baja = sgpAsset('BAJA-1', 'DE BAJA');
+    $stolen = sgpAsset('SUS-1', 'SUSTRAÍDO');
+
+    $screen = new ReportBuilderScreen();
+    $filters = fn (array $f) => array_merge(['state' => '', 'category' => '', 'date_from' => '', 'date_to' => '', 'civil_servant_id' => ''], $f);
+    $sicoins = fn (string $state) => callPrivate($screen, 'querySource', ['assets', $filters(['state' => $state])])->pluck('sicoin')->sort()->values()->all();
+
+    expect($sicoins(ReportBuilderScreen::CURRENT_INVENTORY))->toBe(['ACT-1', 'MAL-1'])
+        ->and($sicoins(''))->toBe(['ACT-1', 'BAJA-1', 'MAL-1', 'SUS-1'])
+        ->and($sicoins('DE BAJA'))->toBe(['BAJA-1']);
+
+    // Sin elegir estado, el formulario envía el inventario vigente
+    $request = fn (array $data) => \Illuminate\Http\Request::create('/', 'POST', $data);
+    expect(callPrivate($screen, 'extractFilters', [$request([]), 'assets'])['state'])->toBe(ReportBuilderScreen::CURRENT_INVENTORY)
+        ->and(callPrivate($screen, 'extractFilters', [$request(['state_filter' => '_all']), 'assets'])['state'])->toBe('')
+        ->and(callPrivate($screen, 'extractFilters', [$request(['state_filter' => ReportBuilderScreen::CURRENT_INVENTORY]), 'movements'])['state'])->toBe('');
+
+    // En el Excel solo salen los vigentes
+    $excel = $this->actingAs($user)->post('/admin/reports/exportBuilderExcel', [
+        'data_source' => 'assets',
+        'columns' => ['asset.sicoin'],
+        'state_filter' => ReportBuilderScreen::CURRENT_INVENTORY,
+    ]);
+    $excel->assertOk();
+    $path = $excel->baseResponse->getFile()->getPathname();
+    $rows = \Maatwebsite\Excel\Facades\Excel::toArray(new class {}, $path, null, \Maatwebsite\Excel\Excel::XLSX)[0];
+    $values = collect($rows)->flatten()->filter()->all();
+
+    expect($values)->toContain('ACT-1', 'MAL-1')->not->toContain('BAJA-1', 'SUS-1');
+});
+
+it('los encabezados de grupo del reporte muestran el valor agrupado', function () {
+    sgpAsset('A-1', 'DISPONIBLE', 'EQUIPO DE COMPUTO');
+    sgpAsset('A-2', 'EN MAL ESTADO', 'DE OFICINA Y MUEBLES');
+
+    $screen = new ReportBuilderScreen();
+    $rows = Asset::all();
+    $extractors = callPrivate($screen, 'getExtractors');
+    $labels = callPrivate($screen, 'getColumnLabels');
+    $headers = fn (string $groupBy) => collect(callPrivate($screen, 'buildDisplayRows', [$rows, ['asset.sicoin'], $extractors, $labels, $groupBy]))
+        ->where('isGroupHeader', true)->pluck('label')->all();
+
+    expect($headers('state'))->toBe(['Estado: DISPONIBLE', 'Estado: EN MAL ESTADO'])
+        ->and($headers('category'))->toBe(['Categoría: DE OFICINA Y MUEBLES', 'Categoría: EQUIPO DE COMPUTO']);
+});

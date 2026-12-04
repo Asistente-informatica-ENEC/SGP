@@ -9,11 +9,14 @@ use App\Models\User;
 use Orchid\Screen\Field;
 use Orchid\Screen\Fields\CheckBox;
 use Orchid\Screen\Fields\Group;
+use Orchid\Screen\Fields\Label;
 use Orchid\Screen\Layouts\Rows;
 use Throwable;
 
 class RolePermissionLayout extends Rows
 {
+    private const COLUMNS = 3;
+
     /**
      * @var User|null
      */
@@ -45,16 +48,17 @@ class RolePermissionLayout extends Rows
 
     private function makeCheckBoxGroup(Collection $permissions, string $title): Collection
     {
-        return $permissions
-            ->map(fn (array $chunks) => $this->makeCheckBox(collect($chunks)))
-            ->flatten()
-            ->map(fn (CheckBox $checkbox, $key) => $key === 0
-                ? $checkbox->title($title)
-                : $checkbox)
-            ->chunk(4)
-            ->map(fn (Collection $checkboxes) => Group::make($checkboxes->toArray())
-                ->alignEnd()
-                ->autoWidth());
+        // El título va en su propia línea para que todas las casillas de una
+        // fila arranquen a la misma altura aunque alguna descripción ocupe dos
+        // líneas; las columnas son de igual ancho en todas las filas.
+        return collect([Label::make('permission_group_'.md5($title))->title($title)])
+            ->merge($permissions
+                ->map(fn (array $chunks) => $this->makeCheckBox(collect($chunks)))
+                ->flatten()
+                ->chunk(self::COLUMNS)
+                ->map(fn (Collection $checkboxes) => Group::make($checkboxes->values()->toArray())
+                    ->alignStart()
+                    ->widthColumns(sprintf('repeat(%d, minmax(0, 1fr))', self::COLUMNS))));
     }
 
     private function makeCheckBox(Collection $chunks): CheckBox
