@@ -1055,3 +1055,39 @@ it('un bien en mal estado sin tarjeta (dato anterior al sistema) se corrige a ma
 
     expect($legacy->fresh()->state)->toBe('DE BAJA');
 });
+
+// ── Bienes activos y fuera de inventario ────────────────────────────────────
+
+it('separa el inventario vigente de los bienes de baja y sustraídos', function () {
+    $manager = sgpManager();
+    $available = sgpAsset('A-1');
+    $badCondition = sgpAsset('M-1');
+    $writtenOff = sgpAsset('M-2');
+    $stolen = sgpAsset('S-1', 'SUSTRAÍDO');
+    $manual = sgpAsset('B-1', 'DE BAJA');
+    sgpCard($manager->civilServant, 'mal_estado', '1', [$badCondition, $writtenOff]);
+
+    $pending = app(PendingDischargeService::class);
+    $pending->request([$writtenOff->id], 'baja', 'Dictamen 7-2026', $manager);
+    $pending->issue(PendingDischarge::pluck('id')->all(), null, '2');
+
+    $data = app(\App\Orchid\Screens\Asset\AssetListScreen::class)->query();
+    $ids = fn ($paginator) => collect($paginator->items())->pluck('sicoin')->sort()->values()->all();
+
+    expect($ids($data['assets']))->toBe(['A-1', 'M-1'])
+        ->and($ids($data['outAssets']))->toBe(['B-1', 'M-2', 'S-1']);
+
+    // Un filtro de estado aplica solo a la pestaña que lo contiene
+    request()->merge(['state' => 'DE BAJA']);
+    $filtered = app(\App\Orchid\Screens\Asset\AssetListScreen::class)->query();
+
+    expect($ids($filtered['assets']))->toBe([])
+        ->and($ids($filtered['outAssets']))->toBe(['B-1', 'M-2']);
+
+    // La pantalla muestra la tarjeta de salida y marca las bajas manuales
+    $this->actingAs($manager)->get('/admin/assets')->assertOk()
+        ->assertSee('Bienes de baja y sustraídos')
+        ->assertSee('Tarjeta de salida No. 002')
+        ->assertSee('Dictamen 7-2026')
+        ->assertSee('Registro manual');
+});

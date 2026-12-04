@@ -46,7 +46,7 @@ class AssetListScreen extends Screen
 
     public function description(): ?string
     {
-        return 'Listado completo de bienes institucionales registrados.';
+        return 'Inventario vigente y, en su propia pestaña, los bienes dados de baja o sustraídos, que se conservan para consulta.';
     }
 
     /**
@@ -217,7 +217,11 @@ class AssetListScreen extends Screen
               ->withoutApplyButton(),
 
             Layout::view('orchid.asset-batch-selector-script'),
-            \App\Orchid\Layouts\Asset\AssetListLayout::class
+
+            Layout::tabs([
+                'Bienes activos' => \App\Orchid\Layouts\Asset\AssetListLayout::class,
+                'Bienes de baja y sustraídos' => \App\Orchid\Layouts\Asset\AssetOutOfInventoryLayout::class,
+            ]),
         ];
     }
 
@@ -247,24 +251,24 @@ class AssetListScreen extends Screen
 
     public function query(): iterable
     {
-        $search = request('search');
+        $filters = request()->only(['search', 'category', 'date']);
         $state = request('state');
-        $category = request('category');
-        $date = request('date');
 
         return [
-            'assets' => Asset::with('pendingDischarge')->when($search, function ($query, $search) {
-                    $query->where(function($q) use ($search) {
-                        $q->where('sicoin', 'like', "%$search%")
-                          ->orWhere('description', 'like', "%$search%");
-                    });
-                })
-                ->when($state, fn($q) => $q->where('state', $state))
-                ->when($category, fn($q) => $q->where('category', $category))
-                ->when($date, fn($q) => $q->whereDate('date', $date))
+            // Inventario vigente: disponibles, asignados y en mal estado
+            'assets' => Asset::with('pendingDischarge')
+                ->search($filters)
+                ->inStates(Asset::ACTIVE_STATES, $state)
                 ->filters()
                 ->defaultSort('id', 'desc')
-                ->paginate()
+                ->paginate(),
+
+            // Fuera de inventario: se conservan para consulta e historial
+            'outAssets' => Asset::with('latestAssignment.responsabilityCard')
+                ->search($filters)
+                ->inStates(Asset::OUT_OF_INVENTORY_STATES, $state)
+                ->orderByDesc('updated_at')
+                ->paginate(15, ['*'], 'page_baja'),
         ];
     }
 
@@ -324,18 +328,16 @@ class AssetListScreen extends Screen
     {
         $filters = $request->only(['search', 'state', 'category', 'date']);
 
-        $assets = Asset::when($filters['search'] ?? null, function ($query, $search) {
-                    $query->where(function($q) use ($search) {
-                        $q->where('sicoin', 'like', "%$search%")
-                          ->orWhere('description', 'like', "%$search%");
-                    });
-                })
-                ->when($filters['state'] ?? null, fn($q, $state) => $q->where('state', $state))
-                ->when($filters['category'] ?? null, fn($q, $category) => $q->where('category', $category))
-                ->when($filters['date'] ?? null, fn($q, $date) => $q->whereDate('date', $date))
-                ->filters()
-                ->defaultSort('id', 'desc')
-                ->get();
+        // Sin filtro de estado se exporta el inventario vigente; para bajas o
+        // sustraídos se elige ese estado en el filtro
+        $assets = Asset::search($filters)
+            ->inStates(
+                empty($filters['state']) ? Asset::ACTIVE_STATES : array_merge(Asset::ACTIVE_STATES, Asset::OUT_OF_INVENTORY_STATES),
+                $filters['state'] ?? null,
+            )
+            ->filters()
+            ->defaultSort('id', 'desc')
+            ->get();
 
         $pdf = \Barryvdh\DomPDF\Facade\Pdf::loadView('pdf.asset_report', compact('assets', 'filters'));
         
