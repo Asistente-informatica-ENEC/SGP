@@ -22,6 +22,13 @@ class BadConditionAssetListLayout extends Table
     protected function columns(): iterable
     {
         return [
+            TD::make('select', '')
+                ->width('40px')
+                ->align(TD::ALIGN_CENTER)
+                ->render(fn (Asset $asset) => $asset->pendingDischarge
+                    ? ''
+                    : '<input type="checkbox" name="exit_asset_ids[]" value="' . $asset->id . '">'),
+
             TD::make('sicoin', 'SICOIN')
                 ->sort()
                 ->render(fn (Asset $asset) => $asset->sicoin),
@@ -43,6 +50,12 @@ class BadConditionAssetListLayout extends Table
 
             TD::make('category', 'Categoría')
                 ->sort(),
+
+            TD::make('holder', 'A cargo de')
+                ->render(fn (Asset $asset) => e($asset->latestAssignment?->responsabilityCard?->civilServant?->name ?? '—')
+                    . ($asset->pendingDischarge
+                        ? '<br><span class="badge bg-warning text-dark">Salida pendiente · ' . e($asset->pendingDischarge->typeLabel()) . '</span>'
+                        : '')),
 
             TD::make('Acciones')
                 ->align(TD::ALIGN_CENTER)

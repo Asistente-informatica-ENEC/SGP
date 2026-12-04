@@ -16,7 +16,20 @@ class PendingDischarge extends Model
     public const TYPES = [
         'descargo' => 'Devolver a disponible',
         'mal_estado' => 'Mal estado',
+        'reparado' => 'Reparado',
+        'baja' => 'Baja',
     ];
+
+    /** Salen de un funcionario (tarjeta de asignación vigente). */
+    public const DISCHARGE_TYPES = ['descargo', 'mal_estado'];
+
+    /** Salen del inventario de mal estado (tarjeta de mal estado vigente). */
+    public const EXIT_TYPES = ['reparado', 'baja'];
+
+    public function isExit(): bool
+    {
+        return in_array($this->type, self::EXIT_TYPES, true);
+    }
 
     protected $fillable = [
         'asset_id',

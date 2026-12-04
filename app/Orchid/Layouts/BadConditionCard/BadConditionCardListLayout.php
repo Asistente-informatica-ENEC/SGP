@@ -35,6 +35,9 @@ class BadConditionCardListLayout extends Table
                         'card' => $card->id,
                     ])),
 
+            TD::make('type', 'Tipo')
+                ->render(fn (ResponsabilityCard $card) => \App\Services\ResponsabilityCardService::typeBadge($card->type)),
+
             TD::make('assign_name', 'Funcionario (Histórico)')
                 ->sort()
                 ->filter(TD::FILTER_TEXT),

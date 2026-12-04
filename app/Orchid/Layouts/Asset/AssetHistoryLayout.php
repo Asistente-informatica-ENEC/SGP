@@ -26,10 +26,10 @@ class AssetHistoryLayout extends Table
 
             TD::make('responsabilityCard.type', 'Movimiento')
                 ->render(function (Assignment $assignment) {
-                    $type = $assignment->responsabilityCard->type ?? 'asignacion';
-                    return $type === 'descargo'
-                        ? '<span class="badge bg-danger text-white">Descargo</span>'
-                        : '<span class="badge bg-success text-white">Asignación</span>';
+                    return \App\Services\ResponsabilityCardService::typeBadge(
+                        $assignment->responsabilityCard->type ?? 'asignacion',
+                        $assignment->exit_reason,
+                    );
                 }),
 
             TD::make('responsabilityCard.civilServant.name', 'Funcionario Responsable')

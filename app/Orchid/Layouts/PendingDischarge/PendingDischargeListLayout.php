@@ -19,7 +19,7 @@ class PendingDischargeListLayout extends Table
                 ->align(TD::ALIGN_CENTER)
                 ->render(fn (PendingDischarge $p) => '<input type="checkbox" class="pending-checkbox" name="pending_ids[]" value="' . $p->id . '" checked>'),
 
-            TD::make('civil_servant', 'Funcionario')
+            TD::make('civil_servant', 'Funcionario / a cargo de')
                 ->render(fn (PendingDischarge $p) => e($p->civilServant->name)),
 
             TD::make('sicoin', 'SICOIN')
@@ -34,9 +34,12 @@ class PendingDischargeListLayout extends Table
                 ->render(fn (PendingDischarge $p) => 'Q ' . number_format((float) $p->asset->value, 2)),
 
             TD::make('type', 'Tipo')
-                ->render(fn (PendingDischarge $p) => $p->type === 'mal_estado'
-                    ? '<span class="badge bg-warning text-dark">Mal estado</span>'
-                    : '<span class="badge bg-secondary">A disponible</span>'),
+                ->render(fn (PendingDischarge $p) => match ($p->type) {
+                    'mal_estado' => '<span class="badge bg-warning text-dark">Mal estado</span>',
+                    'reparado' => '<span class="badge bg-success">Salida: reparado</span>',
+                    'baja' => '<span class="badge bg-dark">Salida: baja</span>',
+                    default => '<span class="badge bg-secondary">A disponible</span>',
+                }),
 
             TD::make('observation', 'Observación')
                 ->style('max-width: 220px; white-space: normal;')

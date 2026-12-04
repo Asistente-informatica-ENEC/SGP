@@ -19,6 +19,7 @@ class Assignment extends Model
         'responsability_card_id',
         'date',
         'observation',
+        'exit_reason',
     ];
 
     public function asset()

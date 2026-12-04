@@ -90,7 +90,7 @@ class CivilServantKardexScreen extends Screen
     {
         // Solo mostrar pestaña de mal estado si este funcionario tiene tarjetas de ese tipo
         $hasBadCondition = ResponsabilityCard::where('civil_servant_id', $this->civilServant->id)
-            ->where('type', 'mal_estado')
+            ->whereIn('type', \App\Services\ResponsabilityCardService::BAD_CONDITION_TYPES)
             ->exists();
 
         $tabs = [

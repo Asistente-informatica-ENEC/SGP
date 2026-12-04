@@ -22,7 +22,7 @@ class PlatformScreen extends Screen
         // 1. Chart Data: Tarjetas de Responsabilidad (Últimos 7 días) — separadas por tipo
         $normalCardsByDay = \App\Models\ResponsabilityCard::selectRaw('DATE(created_at) as date, COUNT(*) as count')
             ->where('created_at', '>=', now()->subDays(6)->startOfDay())
-            ->where('type', '!=', 'mal_estado')
+            ->whereNotIn('type', \App\Services\ResponsabilityCardService::BAD_CONDITION_TYPES)
             ->groupBy('date')
             ->orderBy('date', 'asc')
             ->get()
@@ -30,7 +30,7 @@ class PlatformScreen extends Screen
 
         $badConditionCardsByDay = \App\Models\ResponsabilityCard::selectRaw('DATE(created_at) as date, COUNT(*) as count')
             ->where('created_at', '>=', now()->subDays(6)->startOfDay())
-            ->where('type', 'mal_estado')
+            ->whereIn('type', \App\Services\ResponsabilityCardService::BAD_CONDITION_TYPES)
             ->groupBy('date')
             ->orderBy('date', 'asc')
             ->get()
@@ -167,7 +167,7 @@ class PlatformScreen extends Screen
      */
     public static function permissionForCard(ResponsabilityCard $card): string
     {
-        return $card->type === 'mal_estado' ? 'sgp.bad_condition.view' : 'sgp.responsability_cards.view';
+        return in_array($card->type, \App\Services\ResponsabilityCardService::BAD_CONDITION_TYPES, true) ? 'sgp.bad_condition.view' : 'sgp.responsability_cards.view';
     }
 
     private function findAuthorizedCard(Request $request): ResponsabilityCard

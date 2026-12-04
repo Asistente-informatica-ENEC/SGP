@@ -916,3 +916,142 @@ it('desde Usuarios se vincula el funcionario y se marca al encargado; si pierde 
     expect($other->fresh()->civil_servant_id)->toBeNull()
         ->and($other->fresh()->is_asset_manager)->toBeFalse();
 });
+
+// ── Salida del inventario de mal estado ─────────────────────────────────────
+
+it('el encargado saca bienes de mal estado por reparación o baja con una tarjeta de salida', function () {
+    $manager = sgpManager();
+    $repaired = sgpAsset('M-1');
+    $writtenOff = sgpAsset('M-2');
+    $kept = sgpAsset('M-3');
+    sgpCard($manager->civilServant, 'mal_estado', '1', [$repaired, $writtenOff, $kept]);
+
+    $prepare = fn (string $reason, array $assets, string $observation) => $this->actingAs($manager)
+        ->post('/admin/bad_condition_cards/prepareExit', [
+            'reason' => $reason,
+            'exit_asset_ids' => array_map(fn ($a) => $a->id, $assets),
+            'exit_observation' => $observation,
+        ])->assertRedirect();
+
+    $prepare('reparado', [$repaired], 'Cambio de fuente de poder');
+    $prepare('baja', [$writtenOff], 'Dictamen técnico 15-2026');
+
+    // Mientras está pendiente, el bien sigue en mal estado
+    expect($repaired->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and(PendingDischarge::pluck('type')->sort()->values()->all())->toBe(['baja', 'reparado']);
+
+    $this->actingAs($manager)->get('/admin/pending_discharges')->assertOk()
+        ->assertSee('Sugerido: 2')
+        ->assertDontSee('primera tarjeta de descargo');
+
+    sgpIssue($this, $manager, null, '2')->assertSessionHasNoErrors();
+
+    $exit = ResponsabilityCard::where('type', ResponsabilityCardService::TYPE_EXIT)->sole();
+
+    expect($exit->assignment_code)->toBe('2')
+        ->and($exit->civil_servant_id)->toBe($manager->civil_servant_id)
+        ->and($exit->assignments()->pluck('exit_reason', 'asset_id')->all())->toBe([$repaired->id => 'reparado', $writtenOff->id => 'baja'])
+        ->and($repaired->fresh()->state)->toBe('DISPONIBLE')
+        ->and($writtenOff->fresh()->state)->toBe('DE BAJA')
+        ->and($kept->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and(sgpPdfPages($exit))->toBe(1);
+
+    // El saldo del libro de mal estado baja: vienen 300, van 100 (solo queda M-3)
+    $data = app(ResponsabilityCardService::class)->pdfData($exit);
+    $html = view('pdf.responsability_card', $data)->render();
+
+    expect($data['vienenAmount'])->toEqual(300)
+        ->and($data['vanAmount'])->toEqual(100)
+        ->and($data['vienen'])->toBe('TARJETA No. 1')
+        ->and($html)->toContain('REPARADO')
+        ->and($html)->toContain('BAJA');
+
+    // El bien reparado se puede volver a asignar
+    $codes = app(ResponsabilityCardService::class)->save(new ResponsabilityCard(), [
+        'civil_servant_id' => sgpServant('Ana')->id, 'assignment_code' => '30', 'assign_date' => now(),
+    ], [$repaired->id], [], 'asignacion');
+
+    expect($codes)->toBe(['30'])
+        ->and($repaired->fresh()->state)->toBe('ASIGNADO');
+});
+
+it('ingresos y salidas de mal estado comparten numeración en la bandeja', function () {
+    $manager = sgpManager();
+    $ana = sgpServant('Ana');
+    $incoming = sgpAsset('A-1');
+    $outgoing = sgpAsset('M-1');
+    sgpCard($ana, 'asignacion', '1', [$incoming]);
+    sgpCard($manager->civilServant, 'mal_estado', '4', [$outgoing]);
+
+    $pending = app(PendingDischargeService::class);
+    $pending->request([$incoming->id], 'mal_estado', 'Dañado', $manager);
+    $pending->request([$outgoing->id], 'reparado', 'Reparado', $manager);
+
+    sgpIssue($this, $manager, '2', '')->assertSessionHasErrors('first_bad_condition_code');
+    sgpIssue($this, $manager, '2', '5')->assertSessionHasNoErrors();
+
+    expect(ResponsabilityCard::where('type', 'mal_estado')->latest('id')->value('assignment_code'))->toBe('5')
+        ->and(ResponsabilityCard::where('type', ResponsabilityCardService::TYPE_EXIT)->value('assignment_code'))->toBe('6')
+        ->and(app(ResponsabilityCardService::class)->nextCode('mal_estado'))->toBe('7')
+        ->and($incoming->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and($outgoing->fresh()->state)->toBe('DISPONIBLE');
+});
+
+it('al eliminar la tarjeta de salida los bienes vuelven a mal estado, incluso los dados de baja', function () {
+    $manager = sgpManager();
+    $repaired = sgpAsset('M-1');
+    $writtenOff = sgpAsset('M-2');
+    sgpCard($manager->civilServant, 'mal_estado', '1', [$repaired, $writtenOff]);
+
+    $pending = app(PendingDischargeService::class);
+    $pending->request([$repaired->id], 'reparado', 'Reparado', $manager);
+    $pending->request([$writtenOff->id], 'baja', 'Baja', $manager);
+    $pending->issue(PendingDischarge::pluck('id')->all(), null, '2');
+
+    $exit = ResponsabilityCard::where('type', ResponsabilityCardService::TYPE_EXIT)->sole();
+    $this->actingAs($manager)->post('/admin/bad_condition_cards/remove', ['id' => $exit->id])->assertRedirect();
+
+    expect(ResponsabilityCard::find($exit->id))->toBeNull()
+        ->and($repaired->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and($writtenOff->fresh()->state)->toBe('EN MAL ESTADO');
+});
+
+it('un bien en mal estado no se da de baja ni vuelve a disponible a mano, y el asistente no prepara salidas', function () {
+    $manager = sgpManager();
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $asset = sgpAsset('M-1');
+    $assigned = sgpAsset('A-1');
+    sgpCard($manager->civilServant, 'mal_estado', '1', [$asset]);
+    sgpCard(sgpServant('Ana'), 'asignacion', '1', [$assigned]);
+
+    foreach (['DE BAJA', 'DISPONIBLE'] as $state) {
+        $this->actingAs($manager)->post("/admin/assets/{$asset->id}/edit/save", ['asset' => [
+            'sicoin' => 'M-1', 'description' => 'Bien M-1', 'value' => 100,
+            'state' => $state, 'category' => $asset->category, 'date' => now()->format('Y-m-d'),
+        ]])->assertSessionHasErrors('asset.state');
+    }
+
+    $this->actingAs($assistant)->post('/admin/bad_condition_cards/prepareExit', [
+        'reason' => 'baja', 'exit_asset_ids' => [$asset->id], 'exit_observation' => 'Baja',
+    ])->assertForbidden();
+
+    // Solo salen de mal estado los bienes que están en ese inventario
+    $this->actingAs($manager)->post('/admin/bad_condition_cards/prepareExit', [
+        'reason' => 'reparado', 'exit_asset_ids' => [$assigned->id], 'exit_observation' => 'Reparado',
+    ])->assertRedirect();
+
+    expect($asset->fresh()->state)->toBe('EN MAL ESTADO')
+        ->and(PendingDischarge::count())->toBe(0);
+});
+
+it('un bien en mal estado sin tarjeta (dato anterior al sistema) se corrige a mano', function () {
+    $manager = sgpManager();
+    $legacy = sgpAsset('S-001-B', 'EN MAL ESTADO');
+
+    $this->actingAs($manager)->post("/admin/assets/{$legacy->id}/edit/save", ['asset' => [
+        'sicoin' => 'S-001-B', 'description' => 'Bien S-001-B', 'value' => 100,
+        'state' => 'DE BAJA', 'category' => $legacy->category, 'date' => now()->format('Y-m-d'),
+    ]])->assertSessionHasNoErrors();
+
+    expect($legacy->fresh()->state)->toBe('DE BAJA');
+});

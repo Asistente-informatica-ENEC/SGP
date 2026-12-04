@@ -169,7 +169,9 @@
             @foreach($card->assignments as $assignment)
             @php 
                 $asset = $assignment->asset;
-                $isDescargo = $card->type === 'descargo';
+                // Descargos y salidas de mal estado restan del saldo (columna HABER)
+                $isDescargo = in_array($card->type, \App\Services\ResponsabilityCardService::OUTGOING_TYPES, true);
+                $exitLabel = ['reparado' => 'REPARADO', 'baja' => 'BAJA'][$assignment->exit_reason] ?? null;
             @endphp
             @if($asset)
             <tr>
@@ -180,7 +182,7 @@
                 <td>{{ !$isDescargo ? 'Q. ' . number_format((float)$asset->value, 2, '.', '') : '' }}</td>
                 <td>{{ $isDescargo ? 'Q. ' . number_format((float)$asset->value, 2, '.', '') : '' }}</td>
                 <td>Q. {{ number_format((float)$asset->value, 2, '.', '') }}</td>
-                <td>{{ $assignment->observation }}</td>
+                <td>@if($exitLabel)<strong>{{ $exitLabel }}</strong>@if($assignment->observation): @endif @endif{{ $assignment->observation }}</td>
             </tr>
             @endif
             @endforeach

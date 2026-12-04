@@ -3,6 +3,7 @@
 namespace App\Orchid\Screens\Asset;
 
 use App\Services\FixedAssetsManager;
+use App\Services\ResponsabilityCardService;
 use App\Models\Asset;
 use Illuminate\Http\Request;
 use Orchid\Screen\Actions\Button;
@@ -133,9 +134,34 @@ class AssetEditScreen extends Screen
             ]);
         }
 
-        if ($newState === 'DISPONIBLE' && in_array($asset->state, ['ASIGNADO', 'EN MAL ESTADO'], true)) {
+        if ($asset->state === 'EN MAL ESTADO' && !auth()->user()?->hasAccess('sgp.bad_condition.view')) {
             throw \Illuminate\Validation\ValidationException::withMessages([
-                'asset.state' => "El bien está {$asset->state}. Para dejarlo DISPONIBLE registre un descargo desde Bienes o desde el Kardex del funcionario.",
+                'asset.state' => 'Solo el encargado de activos fijos maneja los bienes en mal estado.',
+            ]);
+        }
+
+        // Si el estado actual lo dio una tarjeta, solo otra tarjeta lo cambia. Los bienes
+        // sin tarjeta que lo respalde (datos anteriores al sistema) se corrigen a mano.
+        $latest = $asset->assignments()->with('responsabilityCard')->latest('id')->first();
+        if (!$latest || ResponsabilityCardService::stateFor($latest) !== $asset->state) {
+            return;
+        }
+
+        if ($asset->state === 'EN MAL ESTADO' && $newState === 'DE BAJA') {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => 'Un bien en mal estado se da de baja con una salida del inventario de mal estado ("Bienes en Mal Estado" › Preparar salida: baja), para que quede registrada en su tarjeta.',
+            ]);
+        }
+
+        if ($newState === 'DISPONIBLE' && $asset->state === 'EN MAL ESTADO') {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => 'El bien está EN MAL ESTADO. Si se reparó, prepare su salida en "Bienes en Mal Estado" › Preparar salida: reparado.',
+            ]);
+        }
+
+        if ($newState === 'DISPONIBLE' && $asset->state === 'ASIGNADO') {
+            throw \Illuminate\Validation\ValidationException::withMessages([
+                'asset.state' => 'El bien está ASIGNADO. Para dejarlo DISPONIBLE registre un descargo desde Bienes o desde el Kardex del funcionario.',
             ]);
         }
     }

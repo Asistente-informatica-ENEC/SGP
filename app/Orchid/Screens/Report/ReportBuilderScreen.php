@@ -504,12 +504,7 @@ class ReportBuilderScreen extends Screen
 
     private static function cardTypeLabel(?string $type): string
     {
-        return match ($type) {
-            'asignacion' => 'Asignación',
-            'descargo' => 'Descargo',
-            'mal_estado' => 'Mal Estado',
-            default => $type ?? '',
-        };
+        return \App\Services\ResponsabilityCardService::typeLabel($type);
     }
 
     private function getGroupValue($row, string $groupBy): string

@@ -28,7 +28,7 @@ class ResponsabilityCardListScreen extends Screen
 
         return [
             'responsabilityCards' => ResponsabilityCard::with('civilServant')
-                ->where('type', '!=', 'mal_estado')
+                ->whereNotIn('type', \App\Services\ResponsabilityCardService::BAD_CONDITION_TYPES)
                 ->when($search, function ($query, $search) {
                     $query->where(function($q) use ($search) {
                         $q->where('assignment_code', 'like', "%$search%")

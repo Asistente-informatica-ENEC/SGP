@@ -33,11 +33,7 @@ class LatestCardsLayout extends Table
                 ->render(fn (ResponsabilityCard $card) => 'No. ' . $card->formatted_code),
 
             TD::make('type', 'Tipo')
-                ->render(fn (ResponsabilityCard $card) => match ($card->type) {
-                    'descargo'   => '<span class="badge bg-danger text-white">Descargo</span>',
-                    'mal_estado' => '<span class="badge bg-warning text-dark">Mal Estado</span>',
-                    default      => '<span class="badge bg-success text-white">Asignación</span>',
-                }),
+                ->render(fn (ResponsabilityCard $card) => \App\Services\ResponsabilityCardService::typeBadge($card->type)),
 
             TD::make('assign_name', 'Funcionario'),
 

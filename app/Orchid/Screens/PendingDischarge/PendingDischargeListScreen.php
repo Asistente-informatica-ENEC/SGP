@@ -27,6 +27,8 @@ class PendingDischargeListScreen extends Screen
 
     public $hasBadCondition = false;
 
+    public $hasDischarges = false;
+
     public $suggestedDischarge;
 
     public $suggestedBadCondition;
@@ -55,7 +57,9 @@ class PendingDischargeListScreen extends Screen
 
         return [
             'pending' => $pending,
-            'hasBadCondition' => $pending->contains('type', 'mal_estado'),
+            'hasDischarges' => $pending->contains(fn (PendingDischarge $p) => !$p->isExit()),
+            // Ingresos a mal estado y salidas (reparado o baja) usan la numeración de mal estado
+            'hasBadCondition' => $pending->contains(fn (PendingDischarge $p) => $p->type === 'mal_estado' || $p->isExit()),
             'suggestedDischarge' => $cards->nextCode('descargo'),
             'suggestedBadCondition' => $cards->nextCode('mal_estado'),
         ];
@@ -92,12 +96,13 @@ class PendingDischargeListScreen extends Screen
                     Input::make('first_discharge_code')
                         ->title('Número de la primera tarjeta de descargo')
                         ->placeholder('Sugerido: ' . $suggestedDischarge)
-                        ->help("Siguiente número disponible para asignación y descargo: <strong>{$suggestedDischarge}</strong>. Escríbalo para confirmarlo contra el formulario físico."),
+                        ->help("Siguiente número disponible para asignación y descargo: <strong>{$suggestedDischarge}</strong>. Escríbalo para confirmarlo contra el formulario físico.")
+                        ->canSee((bool) $this->hasDischarges),
 
                     Input::make('first_bad_condition_code')
                         ->title('Número de la primera tarjeta de mal estado')
                         ->placeholder('Sugerido: ' . $suggestedBadCondition)
-                        ->help("Siguiente número disponible para bienes en mal estado: <strong>{$suggestedBadCondition}</strong>.")
+                        ->help("Siguiente número disponible para bienes en mal estado (ingresos y salidas): <strong>{$suggestedBadCondition}</strong>.")
                         ->canSee((bool) $this->hasBadCondition),
                 ]),
             ])->canSee($this->pending->isNotEmpty()),
@@ -130,6 +135,10 @@ class PendingDischargeListScreen extends Screen
 
         if ($result['mal_estado']) {
             $parts[] = 'Mal estado No. ' . implode(', ', $result['mal_estado']) . ' para ' . $result['manager'];
+        }
+
+        foreach ($result['salida'] as $group) {
+            $parts[] = 'Salida de mal estado No. ' . implode(', ', $group['codes']) . ' de ' . $group['servant'];
         }
 
         Alert::success('Tarjetas generadas: ' . implode('; ', $parts) . '.');

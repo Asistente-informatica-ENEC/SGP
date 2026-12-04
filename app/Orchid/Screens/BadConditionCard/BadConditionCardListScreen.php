@@ -13,6 +13,8 @@ use Orchid\Support\Facades\Alert;
 use App\Exports\ResponsabilityCardExport;
 use App\Services\ResponsabilityCardService;
 use Orchid\Screen\Fields\Input;
+use Orchid\Screen\Fields\TextArea;
+use App\Services\PendingDischargeService;
 use Orchid\Screen\Fields\Group;
 use Orchid\Support\Color;
 use App\Models\Asset;
@@ -32,7 +34,7 @@ class BadConditionCardListScreen extends Screen
 
         return [
             'badConditionCards' => ResponsabilityCard::with('civilServant')
-                ->where('type', 'mal_estado')
+                ->whereIn('type', ResponsabilityCardService::BAD_CONDITION_TYPES)
                 ->when($search, function ($query, $search) {
                     $query->where(function($q) use ($search) {
                         $q->where('assignment_code', 'like', "%$search%")
@@ -44,7 +46,8 @@ class BadConditionCardListScreen extends Screen
                 ->defaultSort('id', 'desc')
                 ->paginate(),
             
-            'badConditionAssets' => Asset::where('state', 'EN MAL ESTADO')
+            'badConditionAssets' => Asset::with(['latestAssignment.responsabilityCard.civilServant', 'pendingDischarge'])
+                ->where('state', 'EN MAL ESTADO')
                 ->when($search, function ($query, $search) {
                     $query->where(function($q) use ($search) {
                         $q->where('sicoin', 'like', "%$search%")
@@ -112,7 +115,30 @@ class BadConditionCardListScreen extends Screen
 
             Layout::tabs([
                 'Tarjetas de Mal Estado' => BadConditionCardListLayout::class,
-                'Listado Individual de Bienes' => BadConditionAssetListLayout::class,
+                'Listado Individual de Bienes' => [
+                    BadConditionAssetListLayout::class,
+                    Layout::rows([
+                        TextArea::make('exit_observation')
+                            ->title('Salida del inventario de mal estado')
+                            ->placeholder('Ej. Reparado por soporte técnico / Dictamen de baja No. ...')
+                            ->rows(2)
+                            ->maxlength(500)
+                            ->help('Marque los bienes, escriba la observación y elija el motivo. Quedan como salida pendiente hasta que genere la tarjeta en "Descargos pendientes".'),
+
+                        Group::make([
+                            \Orchid\Screen\Actions\Button::make('Preparar salida: reparado')
+                                ->icon('bs.tools')
+                                ->method('prepareExit', ['reason' => 'reparado'])
+                                ->type(Color::SUCCESS),
+
+                            \Orchid\Screen\Actions\Button::make('Preparar salida: baja')
+                                ->icon('bs.archive')
+                                ->method('prepareExit', ['reason' => 'baja'])
+                                ->confirm('Los bienes marcados quedarán como salida pendiente por baja. Al generar la tarjeta pasarán a estado DE BAJA.')
+                                ->type(Color::DARK),
+                        ])->autoWidth(),
+                    ]),
+                ],
             ]),
 
             Layout::modal('modalBadConditionCard', [
@@ -207,9 +233,52 @@ class BadConditionCardListScreen extends Screen
         return $cards->pdf($card)->stream('Tarjeta_Responsabilidad_' . $card->assignment_code . '.pdf');
     }
 
+    /**
+     * Prepara la salida de bienes del inventario de mal estado (reparado o baja).
+     * La tarjeta de salida se genera en "Descargos pendientes".
+     */
+    public function prepareExit(Request $request, PendingDischargeService $discharges)
+    {
+        try {
+            $request->validate([
+                'reason' => 'required|in:reparado,baja',
+                'exit_asset_ids' => 'required|array|min:1',
+                'exit_asset_ids.*' => 'integer|exists:assets,id',
+                'exit_observation' => 'required|string|max:500',
+            ], [
+                'exit_asset_ids.required' => 'Marque al menos un bien.',
+                'exit_observation.required' => 'Escriba la observación de la salida.',
+            ]);
+
+            $created = $discharges->request(
+                $request->input('exit_asset_ids'),
+                $request->input('reason'),
+                $request->input('exit_observation'),
+                $request->user(),
+                null,
+                'exit_observation',
+            );
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            Alert::error($e->validator->errors()->first());
+
+            return redirect()->route('platform.bad_condition_card.list');
+        }
+
+        $label = $request->input('reason') === 'baja' ? 'por baja' : 'por reparación';
+        Alert::success("Se prepararon {$created->count()} salida(s) {$label}. Genere la tarjeta en \"Descargos pendientes\".");
+
+        return redirect()->route('platform.bad_condition_card.list');
+    }
+
     public function remove(Request $request, ResponsabilityCardService $cards): void
     {
-        $cards->delete(ResponsabilityCard::findOrFail($request->get('id')));
+        try {
+            $cards->delete(ResponsabilityCard::findOrFail($request->get('id')));
+        } catch (\Illuminate\Validation\ValidationException $e) {
+            Alert::error($e->validator->errors()->first());
+
+            return;
+        }
 
         Alert::info('La tarjeta de mal estado ha sido eliminada. Los bienes que tenía vigentes volvieron a su estado anterior.');
     }
