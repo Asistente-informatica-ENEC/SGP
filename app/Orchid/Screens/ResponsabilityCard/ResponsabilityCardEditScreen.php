@@ -84,9 +84,13 @@ class ResponsabilityCardEditScreen extends Screen
         ];
     }
 
+    /**
+     * Las tarjetas de asignación las crea y edita solo el encargado; el
+     * asistente las consulta y prepara descargos.
+     */
     public function permission(): ?iterable
     {
-        return ['sgp.responsability_cards.view'];
+        return ['sgp.responsability_cards.create'];
     }
 
     public function save(ResponsabilityCard $responsabilityCard, Request $request, ResponsabilityCardService $cards)

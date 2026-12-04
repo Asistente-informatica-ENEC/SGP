@@ -62,7 +62,8 @@ class ResponsabilityCardListScreen extends Screen
         return [
             Link::make('Crear Nueva')
                 ->icon('bs.plus-circle')
-                ->route('platform.responsability_card.create'),
+                ->route('platform.responsability_card.create')
+                ->canSee((bool) auth()->user()?->hasAccess('sgp.responsability_cards.create')),
         ];
     }
 

@@ -691,7 +691,7 @@ it('sugiere el siguiente número sin rellenar el campo', function () {
     sgpCard(sgpServant(), 'asignacion', '8', []);
     sgpCard(sgpServant(), 'mal_estado', '3', []);
 
-    $user = sgpUser(['sgp.responsability_cards.view', 'sgp.bad_condition.view']);
+    $user = sgpUser(['sgp.responsability_cards.view', 'sgp.responsability_cards.create', 'sgp.bad_condition.view']);
 
     $normal = $this->actingAs($user)->get('/admin/responsability_cards/create')->assertOk()->getContent();
     $bad = $this->actingAs($user)->get('/admin/bad_condition_cards/create')->assertOk()->getContent();
@@ -1140,4 +1140,109 @@ it('los encabezados de grupo del reporte muestran el valor agrupado', function (
 
     expect($headers('state'))->toBe(['Estado: DISPONIBLE', 'Estado: EN MAL ESTADO'])
         ->and($headers('category'))->toBe(['Categoría: DE OFICINA Y MUEBLES', 'Categoría: EQUIPO DE COMPUTO']);
+});
+
+// ── 9. Cambio de encargado, asignaciones y contraseñas ──────────────────────
+
+it('cada tarjeta conserva la firma del encargado que la emitió aunque después cambie', function () {
+    $pdfHtml = fn (ResponsabilityCard $card) => view('pdf.responsability_card', app(ResponsabilityCardService::class)->pdfData($card->refresh()))->render();
+
+    // Emitida sin encargado vigente: firma el primero que se designe
+    $legacy = sgpCard(sgpServant('Ana'), 'asignacion', '1', [sgpAsset('A-1')]);
+    expect($legacy->refresh()->manager_name)->toBeNull();
+
+    $first = sgpManager('Primera Encargada');
+    $old = sgpCard(sgpServant('Beto'), 'asignacion', '2', [sgpAsset('A-2')]);
+    expect($pdfHtml($legacy))->toContain('Primera Encargada')
+        ->and($old->refresh()->manager_name)->toBe('Primera Encargada');
+
+    // Cambia el encargado: lo anterior queda con su nombre, lo nuevo con el del nuevo
+    $second = sgpManager('Segundo Encargado');
+    $new = sgpCard(sgpServant('Carla'), 'asignacion', '3', [sgpAsset('A-3')]);
+
+    expect($pdfHtml($legacy))->toContain('Primera Encargada')->not->toContain('Segundo Encargado')
+        ->and($pdfHtml($old))->toContain('Primera Encargada')->not->toContain('Segundo Encargado')
+        ->and($pdfHtml($new))->toContain('Segundo Encargado')
+        ->and($first->refresh()->is_asset_manager)->toBeFalse()
+        ->and($second->refresh()->is_asset_manager)->toBeTrue();
+});
+
+it('el mal estado anterior sigue a nombre del encargado saliente y lo nuevo va al nuevo', function () {
+    sgpManager('Primera Encargada');
+    $ana = sgpServant('Ana');
+    $old = sgpAsset('A-1');
+    $new = sgpAsset('A-2');
+    sgpCard($ana, 'asignacion', '1', [$old, $new]);
+
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    app(PendingDischargeService::class)->request([$old->id], 'mal_estado', 'Dañado', $assistant);
+    sgpIssue($this, sgpRoleUser(FixedAssetsManager::ROLE_MANAGER), '10', '1');
+
+    $second = sgpManager('Segundo Encargado');
+    app(PendingDischargeService::class)->request([$new->id], 'mal_estado', 'Dañado', $assistant);
+    sgpIssue($this, $second, '11', '2');
+
+    $holder = fn (Asset $asset) => $asset->refresh()->latestAssignment->responsabilityCard;
+
+    expect($holder($old)->civilServant->name)->toBe('Primera Encargada')
+        ->and($holder($old)->manager_name)->toBe('Primera Encargada')
+        ->and($holder($new)->civilServant->name)->toBe('Segundo Encargado')
+        ->and($holder($new)->manager_name)->toBe('Segundo Encargado');
+});
+
+it('solo el encargado crea y edita tarjetas de asignación; el asistente las consulta', function () {
+    $card = sgpCard(sgpServant('Ana'), 'asignacion', '1', [sgpAsset('A-1')]);
+    $assistant = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $manager = sgpRoleUser(FixedAssetsManager::ROLE_MANAGER);
+
+    $list = $this->actingAs($assistant)->get('/admin/responsability_cards')->assertOk()->getContent();
+    expect($list)->not->toContain('Crear Nueva')
+        ->and($list)->not->toContain(route('platform.responsability_card.edit', $card));
+
+    $this->actingAs($assistant)->get('/admin/responsability_cards/create')->assertForbidden();
+    $this->actingAs($assistant)->get("/admin/responsability_cards/{$card->id}/edit")->assertForbidden();
+    $this->actingAs($assistant)->post('/admin/responsability_cards/create/save', ['responsabilityCard' => [
+        'civil_servant_id' => $card->civil_servant_id, 'assignment_code' => '2', 'assign_date' => '2026-12-01',
+    ]])->assertForbidden();
+    expect(ResponsabilityCard::count())->toBe(1);
+
+    $this->actingAs($manager)->get('/admin/responsability_cards/create')->assertOk();
+    expect($this->actingAs($manager)->get('/admin/responsability_cards')->getContent())->toContain('Crear Nueva');
+});
+
+it('la contraseña que pone el administrador obliga a cambiarla al entrar', function () {
+    $admin = sgpRoleUser(FixedAssetsManager::ROLE_ADMIN);
+    $ana = sgpRoleUser(FixedAssetsManager::ROLE_ASSISTANT);
+    $userData = fn (User $u, array $extra = []) => ['user' => array_merge(['name' => $u->name, 'email' => $u->email, 'roles' => $u->roles->pluck('id')->all()], $extra)];
+
+    // Restablecer la contraseña de otro usuario la vuelve temporal
+    $this->actingAs($admin)->post("/admin/users/{$ana->id}/edit/save", $userData($ana, ['password' => 'Temporal123']))->assertRedirect();
+    expect($ana->refresh()->must_change_password)->toBeTrue();
+
+    // Sin cambiarla solo puede ir a su perfil
+    $this->actingAs($ana)->get('/admin/assets')->assertRedirect(route('platform.profile'));
+    $this->actingAs($ana)->get('/admin/profile')->assertOk();
+
+    $this->actingAs($ana)->post('/admin/profile/changePassword', [
+        'old_password' => 'Temporal123',
+        'password' => 'MiClave456',
+        'password_confirmation' => 'MiClave456',
+    ])->assertRedirect();
+
+    expect($ana->refresh()->must_change_password)->toBeFalse();
+    $this->actingAs($ana)->get('/admin/assets')->assertOk();
+
+    // Un usuario nuevo también entra con contraseña temporal
+    $this->actingAs($admin)->post('/admin/users/create/save', ['user' => [
+        'name' => 'Nuevo', 'email' => 'nuevo@sgp.test', 'password' => 'Temporal123',
+    ]])->assertRedirect();
+    expect(User::where('email', 'nuevo@sgp.test')->first()->must_change_password)->toBeTrue();
+
+    // El administrador que cambia la suya no queda obligado
+    $this->actingAs($admin)->post("/admin/users/{$admin->id}/edit/save", $userData($admin, ['password' => 'OtraClave789']))->assertRedirect();
+    expect($admin->refresh()->must_change_password)->toBeFalse();
+
+    // Puede cerrar sesión aunque no la haya cambiado
+    $this->actingAs($admin)->post("/admin/users/{$ana->id}/edit/save", $userData($ana->load('roles'), ['password' => 'Temporal999']));
+    $this->actingAs($ana->refresh())->post('/admin/logout')->assertRedirect();
 });

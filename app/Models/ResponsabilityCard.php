@@ -6,6 +6,7 @@ use Illuminate\Database\Eloquent\Model;
 use Orchid\Screen\AsSource;
 use Orchid\Filters\Filterable;
 use Illuminate\Database\Eloquent\Factories\HasFactory;
+use App\Services\FixedAssetsManager;
 
 class ResponsabilityCard extends Model
 {
@@ -25,6 +26,26 @@ class ResponsabilityCard extends Model
         'assign_date',
         'update_date',
     ];
+
+    /**
+     * Cada tarjeta queda firmada por el encargado vigente al emitirla; si
+     * después cambia el encargado, la tarjeta conserva el nombre original.
+     */
+    protected static function booted(): void
+    {
+        static::creating(function (self $card) {
+            $card->manager_name ??= app(FixedAssetsManager::class)->currentServant()?->name;
+        });
+    }
+
+    /**
+     * Nombre del encargado que firma la tarjeta. Las que se emitieron sin
+     * encargado vigente toman el actual hasta que este cambie.
+     */
+    public function signingManagerName(): ?string
+    {
+        return $this->manager_name ?? app(FixedAssetsManager::class)->currentServant()?->name;
+    }
 
     public function civilServant()
     {

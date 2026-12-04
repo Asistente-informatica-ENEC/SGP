@@ -209,8 +209,8 @@
             <tr>
                 <td style="width: 40%; text-align: center;">
                     <div style="margin-bottom: 2px;">f. ________________________________________</div>
-                    {{-- Firma siempre el encargado vigente, sin importar quién imprime --}}
-                    <div>{{ optional(optional($manager ?? null)->civilServant)->name }}</div>
+                    {{-- Firma el encargado que emitió la tarjeta, sin importar quién imprime ni si después cambió --}}
+                    <div>{{ $card->signingManagerName() }}</div>
                     <div>Encargado(a) de la Unidad de Activos</div>
                 </td>
                 <td style="width: 20%;"></td>

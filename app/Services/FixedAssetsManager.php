@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\CivilServant;
+use App\Models\ResponsabilityCard;
 use App\Models\User;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -36,6 +37,7 @@ class FixedAssetsManager
     /** Lo que solo el encargado (y el administrador) puede hacer. */
     public const MANAGER_PERMISSIONS = [
         'sgp.bad_condition.view',
+        'sgp.responsability_cards.create',
         'sgp.discharges.issue',
         'sgp.assets.write_off',
         'sgp.assets.delete',
@@ -89,6 +91,20 @@ class FixedAssetsManager
     }
 
     /**
+     * Antes de que cambie el encargado (o su funcionario), las tarjetas que
+     * aún no tenían firma guardada quedan a nombre del encargado saliente.
+     * Lo histórico conserva su nombre; lo nuevo saldrá con el del nuevo.
+     */
+    public function freezeUnsignedCards(): void
+    {
+        $name = $this->currentServant()?->name;
+
+        if ($name) {
+            ResponsabilityCard::whereNull('manager_name')->update(['manager_name' => $name]);
+        }
+    }
+
+    /**
      * Deja a $user como único encargado vigente.
      *
      * @throws ValidationException
@@ -110,6 +126,7 @@ class FixedAssetsManager
         }
 
         DB::transaction(function () use ($user) {
+            $this->freezeUnsignedCards();
             User::where('is_asset_manager', true)->whereKeyNot($user->id)->update(['is_asset_manager' => false]);
             $user->forceFill(['is_asset_manager' => true])->save();
         });

@@ -405,7 +405,6 @@ class ResponsabilityCardService
             'van' => $vanCard ? 'TARJETA No. ' . $vanCard->assignment_code : '...............',
             'vienenAmount' => $vienenAmount,
             'vanAmount' => in_array($card->type, self::OUTGOING_TYPES, true) ? $vienenAmount - $cardAmount : $vienenAmount + $cardAmount,
-            'manager' => app(FixedAssetsManager::class)->current(),
         ];
 
         if ($isBadCondition) {

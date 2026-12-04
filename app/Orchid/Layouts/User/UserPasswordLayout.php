@@ -31,7 +31,8 @@ class UserPasswordLayout extends Rows
             Password::make('user.password')
                 ->placeholder($placeholder)
                 ->title(__('Password'))
-                ->required(! $exists),
+                ->required(! $exists)
+                ->help('Contraseña temporal: al entrar, el sistema le pedirá al usuario que la cambie por una propia.'),
         ];
     }
 }

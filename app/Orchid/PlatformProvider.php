@@ -93,6 +93,7 @@ class PlatformProvider extends OrchidServiceProvider
                 ->addPermission('sgp.profile.view', 'Mi Perfil'),
 
             ItemPermission::group('SGP · Acciones del encargado')
+                ->addPermission('sgp.responsability_cards.create', 'Crear y editar tarjetas de asignación')
                 ->addPermission('sgp.discharges.issue', 'Generar tarjetas de descargos pendientes')
                 ->addPermission('sgp.assets.write_off', 'Marcar bienes DE BAJA o SUSTRAÍDO')
                 ->addPermission('sgp.assets.delete', 'Eliminar bienes')

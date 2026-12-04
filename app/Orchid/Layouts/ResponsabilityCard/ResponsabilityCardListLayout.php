@@ -59,7 +59,8 @@ class ResponsabilityCardListLayout extends Table
                     ->list([
                         Link::make('Editar')
                             ->route('platform.responsability_card.edit', [$card])
-                            ->icon('bs.pencil'),
+                            ->icon('bs.pencil')
+                            ->canSee((bool) auth()->user()?->hasAccess('sgp.responsability_cards.create')),
 
                         Button::make('Exportar Excel')
                             ->icon('bs.file-earmark-excel')

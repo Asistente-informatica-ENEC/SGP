@@ -56,14 +56,15 @@ class User extends Authenticatable
     }
 
     /**
-     * Auto-clear the must_change_password flag when the password is updated.
+     * Al cambiar la contraseña se quita la obligación de cambiarla, salvo que
+     * quien la cambie la vuelva a exigir (el administrador al asignar una nueva).
      */
     protected static function boot(): void
     {
         parent::boot();
 
         static::updating(function (self $user) {
-            if ($user->isDirty('password')) {
+            if ($user->isDirty('password') && !$user->isDirty('must_change_password')) {
                 $user->must_change_password = false;
             }
         });

@@ -191,8 +191,17 @@ class UserEditScreen extends Screen
             ->collapse()
             ->toArray();
 
+        // Si cambia el funcionario del encargado vigente, lo ya emitido conserva su firma
+        if ($user->is_asset_manager && (int) $user->civil_servant_id !== (int) $request->input('user.civil_servant_id')) {
+            app(FixedAssetsManager::class)->freezeUnsignedCards();
+        }
+
+        // La contraseña que pone el administrador es temporal: el usuario debe
+        // cambiarla al entrar. Si el administrador cambia la suya, no.
         $user->when($request->filled('user.password'), function (Builder $builder) use ($request) {
-            $builder->getModel()->password = Hash::make($request->input('user.password'));
+            $model = $builder->getModel();
+            $model->password = Hash::make($request->input('user.password'));
+            $model->must_change_password = !$model->exists || $model->id !== $request->user()?->id;
         });
 
         $user
@@ -234,6 +243,7 @@ class UserEditScreen extends Screen
             return;
         }
 
+        app(FixedAssetsManager::class)->freezeUnsignedCards();
         $user->forceFill(['is_asset_manager' => false])->save();
 
         Alert::warning("{$user->name} dejó de ser el encargado de activos fijos vigente porque ya no tiene el rol de encargado o un funcionario vinculado. Marque al nuevo encargado; mientras tanto no se podrán registrar bienes en mal estado y las tarjetas saldrán sin nombre en la firma del encargado.");
