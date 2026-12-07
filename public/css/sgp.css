@@ -1,5 +1,12 @@
 /* Ajustes propios del panel SGP sobre los estilos de Orchid. */
 
+/* Fondo institucional de la pantalla de inicio de sesión. */
+.page-platform-login {
+    background:
+        linear-gradient(rgba(10, 26, 51, .45), rgba(10, 26, 51, .45)),
+        url('/images/fondoenec.jpeg') center center / cover no-repeat fixed;
+}
+
 /* Permisos de usuarios y roles: las descripciones largas se ajustan a su
    columna en lugar de encimarse con la siguiente, y todas las de una fila
    empiezan a la misma altura. */
